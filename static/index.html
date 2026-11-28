@@ -39,8 +39,8 @@
     <div class="row" style="margin-top:10px">
       <input type="range" id="pl" min="125" max="250" step="5" value="150">
       <span class="mono" id="pl-val">150 W</span>
-      <button class="pri" id="pl-apply">Apply</button>
-      <button id="pl-factory">Factory limits</button>
+      <button class="pri" id="pl-apply" disabled>Apply</button>
+      <button id="pl-factory" disabled>Factory limits</button>
       <button id="pl-adv" aria-pressed="false" aria-controls="pl-advanced">Advanced</button>
     </div>
     <div id="pl-advanced" hidden>
@@ -66,7 +66,7 @@
     <div class="k">State: <b id="llm-mode-state" class="mono">—</b></div>
     <div class="k">Last automatic action: <b id="last-action" class="mono">—</b></div>
     <div class="row" style="margin-top:10px">
-      <button id="reset-settings" title="Timers and auto-switch back to their defaults. The power limits are forgotten, not applied.">Reset settings to defaults</button>
+      <button id="reset-settings" disabled title="Timers and auto-switch back to their defaults. The power limits are forgotten, not applied.">Reset settings to defaults</button>
     </div>
   </div>
 
@@ -617,7 +617,10 @@ function renderInventory(inv) {
 // One `/api/status` at a time. The answer can take 30 s (an SSH of the card
 // host that is timing out), and a poll that lands on top of another paints an
 // older answer over a newer one.
+let paintSeq = 0;
+
 async function fetchAndPaint() {
+  const seq = ++paintSeq;
   let s;
   try { s = await api('/api/status'); }
   catch (e) {
@@ -629,7 +632,9 @@ async function fetchAndPaint() {
       probe: {errors: [String(e.message || e)]}});
     return;
   }
+  if (seq !== paintSeq) return;
   last = s;
+  $('reset-settings').disabled = false;
   const g = s.gpu || {};
   const gpus = Array.isArray(s.gpus) ? s.gpus : (g.name ? [g] : []);
   renderInventory(s.inventory || {});
@@ -867,7 +872,8 @@ document.querySelectorAll('#comfy button[data-comfy]').forEach((b) => {
     if (action === 'start') {
       // A bare start would OOM the first load: the card has to be freed.
       return act(b, '/api/mode/image', null,
-        {pending: 'Freeing the card and starting ComfyUI…', done: 'Image mode: ComfyUI is up'});
+        {group: '#comfy', pending: 'Freeing the card and starting ComfyUI…',
+         done: 'Image mode: ComfyUI is up'});
     }
     pressed('#comfy button[data-comfy]', (d) => d.comfy === action && action !== 'restart');
     act(b, '/api/comfy/' + action, null,
@@ -939,6 +945,8 @@ function paintLogs(text) {
 
 async function loadLogs() {
   const btn = $('log-refresh');
+  // The follow timer can fire while the previous tail is still in flight.
+  if (btn.classList.contains('busy')) return;
   setBusy(btn, true);
   startRequest();
   try {

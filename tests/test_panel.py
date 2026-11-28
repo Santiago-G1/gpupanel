@@ -1045,6 +1045,67 @@ def test_an_unknown_model_is_a_404(panel):
     assert exc.value.status_code == 404
 
 
+def test_a_load_counts_as_activity(panel):
+    panel.llama_models = lambda: [{"id": "big", "status": "unloaded"}]
+    panel.llama_request = lambda *a, **kw: Reply(200)
+    before = panel.last_busy
+    panel.llama_load()
+    assert panel.last_busy >= before
+    assert panel.state["last_busy"] == panel.last_busy
+
+
+def test_a_router_that_is_down_is_a_502_on_load(panel):
+    def boom(*a, **kw):
+        raise panel.httpx.ConnectError("down")
+
+    panel.llama_load = boom
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.llama_load_api(None, "t")
+    assert exc.value.status_code == 502
+    assert "router" in exc.value.detail
+
+
+def test_a_router_that_is_down_is_a_502_on_unload(panel):
+    def boom(*a, **kw):
+        raise panel.httpx.ConnectError("down")
+
+    panel.llama_unload_all = boom
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.llama_unload("t")
+    assert exc.value.status_code == 502
+
+
+def test_set_auto_applies_nothing_when_a_value_is_rejected(panel):
+    before = dict(panel.state)
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.set_auto({"enabled": False, "llama_idle_min": 30, "ml_idle_min": 5000}, "t")
+    assert exc.value.status_code == 400
+    assert panel.state["enabled"] == before["enabled"]
+    assert panel.state["llama_idle_min"] == before["llama_idle_min"]
+
+
+def test_set_auto_rejects_a_string_flag(panel):
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.set_auto({"enabled": "false"}, "t")
+    assert exc.value.status_code == 400
+
+
+def test_an_invisible_card_gets_no_power_command(panel):
+    assert panel.power_command({"driver_visible": False, "vendor": "nvidia", "index": "0"}, 150) is None
+    assert panel.power_command({"driver_visible": True, "vendor": "nvidia", "index": "0"}, 150) == (
+        "nvidia-smi -i 0 -pl 150")
+
+
+def test_jellyfin_starts_the_container_after_the_edit(panel, monkeypatch):
+    seen = []
+    monkeypatch.setattr(panel, "JELLYFIN", True)
+    monkeypatch.setattr(panel, "JELLYFIN_CONTAINER", "jellyfin")
+    monkeypatch.setattr(panel, "ssh_script", lambda host, script, timeout=60: seen.append(script) or Proc())
+    panel.jellyfin_set_accel("nvenc")
+    assert seen and seen[0].rstrip().endswith("docker start jellyfin >/dev/null")
+    assert seen[0].count("docker start jellyfin") == 2  # the EXIT trap and the explicit one
+
+
 # --- the models folder ------------------------------------------------------
 def test_the_folder_lists_its_models(monkeypatch, tmp_path):
     panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models", AI_CTID="126")

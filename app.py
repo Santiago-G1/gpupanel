@@ -632,11 +632,13 @@ def gather_probes(jobs):
     2.3 s per page load, most of it waiting.
     """
     futures = {name: PROBE_POOL.submit(job) for name, job in jobs.items()}
+    deadline = time.monotonic() + 90
     out = {}
     for name, future in futures.items():
         try:
-            out[name] = future.result(timeout=90)
+            out[name] = future.result(timeout=max(0.0, deadline - time.monotonic()))
         except Exception as exc:  # noqa: BLE001 - a failed probe is an answer
+            future.cancel()
             out[name] = exc
     return out
 
@@ -891,6 +893,10 @@ def power_command(card, watts):
     """
     setter = card.get("setter")
     if setter is None:
+        # A card the driver gave up on has a sysfs index, not an nvidia-smi one:
+        # `-i 0` would change the limit of a healthy card.
+        if card.get("driver_visible", True) is not True:
+            return None
         setter = "nvidia-smi" if card.get("vendor") in (None, "nvidia") else ""
     index = card.get("index")
     if setter == "nvidia-smi" and index is not None:
@@ -1422,6 +1428,8 @@ def jellyfin_set_accel(accel):
         # sed exits 0 even when it changed nothing: without this the panel would
         # report an accelerator Jellyfin never got.
         f"grep -q '<HardwareAccelerationType>{accel}</HardwareAccelerationType>' \"$F\"\n"
+        # The EXIT trap starts it best-effort; this one decides the answer.
+        f"docker start {JELLYFIN_CONTAINER} >/dev/null\n"
     )
     p = ssh_script(JELLYFIN_HOST, script)
     if p.returncode != 0:
@@ -1901,9 +1909,12 @@ def auto_tick():
         ml_up = immich_ml_state() == "running"
         ml_quiet = time.time() - note_consumer(CONSUMERS["immich_ml"], ml_up)
         if ml_up and ml_quiet > state["ml_idle_min"] * 60 and immich_ml_queue_active() == 0:
-            with contextlib.suppress(HTTPException):
+            try:
                 immich_ml("stop")
-            record_action(f"Immich ML idle {int(ml_quiet // 60)} min: stopped to free VRAM")
+            except HTTPException as exc:
+                log.warning("Immich ML did not stop: %s", exc)
+            else:
+                record_action(f"Immich ML idle {int(ml_quiet // 60)} min: stopped to free VRAM")
     else:
         # The timer is off: forget the consumer so enabling it starts from now.
         note_consumer(CONSUMERS["immich_ml"], False)
@@ -2321,8 +2332,11 @@ def set_mode(mode: str, _: str = Depends(require_auth)):
 
 @app.post("/api/auto")
 def set_auto(body: dict = Body(...), _: str = Depends(require_auth)):
+    changes = {}
     if "enabled" in body:
-        state["enabled"] = bool(body["enabled"])
+        if not isinstance(body["enabled"], bool):
+            raise HTTPException(400, "enabled must be true or false")
+        changes["enabled"] = body["enabled"]
     for key in ("llama_idle_min", "ml_idle_min", "comfy_idle_min"):
         if key in body:
             try:
@@ -2331,8 +2345,12 @@ def set_auto(body: dict = Body(...), _: str = Depends(require_auth)):
                 raise HTTPException(400, f"{key} must be a whole number of minutes") from None
             if value < 0 or value > 1440:
                 raise HTTPException(400, f"{key} must be 0..1440 minutes")
-            state[key] = value
-    save_state()
+            changes[key] = value
+    # Nothing is applied until every value validated: a 400 leaves the state as
+    # it was, and the write is serialized with the tick.
+    with STATE_LOCK:
+        state.update(changes)
+        save_state()
     return auto_snapshot()
 
 
@@ -2697,19 +2715,35 @@ def llama_load(model=None):
                       json={"model": target, "messages": [{"role": "user", "content": "preload"}],
                             "max_tokens": 1, "temperature": 0})
     r.raise_for_status()
+    global last_busy
+    last_busy = time.time()
+    state["last_busy"] = last_busy
+    save_state()
     return {"model": target, "http": r.status_code, "seconds": round(time.time() - started, 1)}
 
 
 @app.post("/api/llama/unload")
 def llama_unload(_: str = Depends(require_auth)):
-    unloaded = llama_unload_all()
+    try:
+        unloaded = llama_unload_all()
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        log.warning("llama unload: %s", exc)
+        raise HTTPException(502, "the router did not answer") from None
     return {"unloaded": model_names([{"id": u["model"]} for u in unloaded])}
 
 
 @app.post("/api/llama/load")
 def llama_load_api(body: dict = Body(default=None), _: str = Depends(require_auth)):
     """Load the first served model, or the one named in the body."""
-    return llama_load((body or {}).get("model"))
+    try:
+        return llama_load((body or {}).get("model"))
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        log.warning("llama load: %s", exc)
+        raise HTTPException(502, "the router did not load the model") from None
 
 
 @app.get("/api/llama/logs")
