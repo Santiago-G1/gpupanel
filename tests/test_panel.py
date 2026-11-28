@@ -1106,6 +1106,36 @@ def test_jellyfin_starts_the_container_after_the_edit(panel, monkeypatch):
     assert seen[0].count("docker start jellyfin") == 2  # the EXIT trap and the explicit one
 
 
+def test_a_proxy_error_is_not_a_running_comfyui(panel, monkeypatch):
+    monkeypatch.setattr(panel, "COMFY", True)
+    monkeypatch.setattr(panel, "COMFY_API", True)
+    monkeypatch.setattr(panel, "COMFY_URL", "http://comfy.test")
+    monkeypatch.setattr(panel.httpx, "get", lambda *a, **kw: Reply(502))
+    monkeypatch.setattr(panel, "ssh", lambda *a, **kw: Proc("exited"))
+    # The API answered, but not with ComfyUI: the container is the fallback.
+    assert panel.comfy_state(force=True) == "exited"
+
+
+def test_comfy_stats_with_a_server_error_is_an_error(panel, monkeypatch):
+    monkeypatch.setattr(panel, "COMFY_API", True)
+    monkeypatch.setattr(panel, "comfy_state", lambda force=False: "running")
+    monkeypatch.setattr(panel.httpx, "get", lambda *a, **kw: Reply(500))
+    assert "error" in panel.comfy_stats()
+
+
+def test_factory_limits_forget_every_card_of_a_machine_wide_setter(panel, monkeypatch):
+    cards = [{"index": "0", "uuid": "A", "vendor": "amd", "setter": "rocm-smi",
+              "power_per_card": False, "power_default": "200", "power_min": "100", "power_max": "250"},
+             {"index": "1", "uuid": "B", "vendor": "amd", "setter": "rocm-smi",
+              "power_per_card": False, "power_default": "200", "power_min": "100", "power_max": "250"}]
+    monkeypatch.setattr(panel, "gpu_status", lambda: {"gpus": cards})
+    monkeypatch.setattr(panel, "_apply_power", lambda planned: [{"index": "0", "ok": True}])
+    panel.state["power_limits"] = {panel.limit_key(cards[0]): 200, panel.limit_key(cards[1]): 200}
+    panel._power_factory()
+    assert cards[0]["uuid"] not in panel.state["power_limits"]
+    assert cards[1]["uuid"] not in panel.state["power_limits"]
+
+
 # --- the models folder ------------------------------------------------------
 def test_the_folder_lists_its_models(monkeypatch, tmp_path):
     panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models", AI_CTID="126")

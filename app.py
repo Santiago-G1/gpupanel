@@ -1271,9 +1271,9 @@ def comfy_state(force=False):
         return "unconfigured"
     if COMFY_API:
         try:
-            httpx.get(f"{COMFY_URL}/system_stats", timeout=3)
-            COMFY_STATE.update({"at": time.time(), "value": "running", "ttl": COMFY_STATE_TTL})
-            return "running"
+            if httpx.get(f"{COMFY_URL}/system_stats", timeout=3).is_success:
+                COMFY_STATE.update({"at": time.time(), "value": "running", "ttl": COMFY_STATE_TTL})
+                return "running"
         except Exception:  # noqa: BLE001 - not answering: ask the container
             pass
     now = time.time()
@@ -1334,14 +1334,18 @@ def comfy_stats():
     if not COMFY_API or out["state"] != "running":
         return out
     try:
-        stats = httpx.get(f"{COMFY_URL}/system_stats", timeout=8).json()
+        response = httpx.get(f"{COMFY_URL}/system_stats", timeout=8)
+        response.raise_for_status()
+        stats = response.json()
         device = (stats.get("devices") or [{}])[0]
         out["device"] = device.get("name")
         out["type"] = device.get("type")
         out["vram_free"] = round((device.get("vram_free") or 0) / 2**20)
         out["vram_total"] = round((device.get("vram_total") or 0) / 2**20)
         out["torch"] = (stats.get("system") or {}).get("pytorch_version")
-        queue = httpx.get(f"{COMFY_URL}/queue", timeout=8).json()
+        queue = httpx.get(f"{COMFY_URL}/queue", timeout=8)
+        queue.raise_for_status()
+        queue = queue.json()
         out["queue"] = len(queue.get("queue_running") or []) + len(queue.get("queue_pending") or [])
     except Exception as exc:  # noqa: BLE001 - a starting container has no API yet
         out["error"] = str(exc)
@@ -1883,13 +1887,18 @@ def auto_tick():
                 unloaded = llama_unload_all()
                 if unloaded and not comfy_up:
                     back = []
-                    with contextlib.suppress(HTTPException):
-                        if IMMICH:
+                    if IMMICH:
+                        try:
                             immich_ml("start")
                             back.append("Immich ML on")
-                        if JELLYFIN:
+                        except HTTPException as exc:
+                            log.warning("Immich ML did not start: %s", exc)
+                    if JELLYFIN:
+                        try:
                             accel = jellyfin_reclaim_gpu().get("accel")
                             back.append(f"Jellyfin back to {accel_label(accel)}")
+                        except HTTPException as exc:
+                            log.warning("Jellyfin did not come back: %s", exc)
                     llm_blocked = False
                     names = ", ".join(model_names([{"id": u["model"]} for u in unloaded]))
                     record_action(f"GPU idle {int(idle // 60)} min: unloaded {names}"
@@ -2653,8 +2662,12 @@ def _power_factory():
         limits = state.get("power_limits")
         if not isinstance(limits, dict):
             limits = state["power_limits"] = {}
-        for card, _, _ in planned:
-            if card.get("index") not in moved:
+        shared_setters = {card.get("setter") for card, _, _ in planned
+                          if card.get("power_per_card") is False}
+        for card in cards:
+            # A machine-wide command moved every card with its setter; a
+            # per-card command only the ones that answered.
+            if card.get("index") not in moved and card.get("setter") not in shared_setters:
                 continue
             # A card that refused keeps its saved value: the operator asked for
             # it and the next start is allowed to try again.
