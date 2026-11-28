@@ -79,6 +79,8 @@
     <div class="card">
       <div class="k">llama.cpp <span id="llama-pill" class="pill">—</span></div>
       <div id="llama-list" style="margin:10px 0"></div>
+      <select id="llama-model" class="mono" style="max-width:100%;margin:0 6px 6px 0"></select>
+      <button class="on" id="llama-load">Preload</button>
       <button class="warn" id="llama-unload">Unload every model</button>
     </div>
     <div class="card">
@@ -420,6 +422,15 @@ function paintState(s) {
   unavailable('#jf button', !cfg.jellyfin);
   unavailable('#comfy button[data-comfy]', !cfg.comfyui);
 
+  const sel = $('llama-model');
+  const modelIds = Array.isArray(s.llama) ? s.llama.map((m) => m.id) : [];
+  if (sel.dataset.ids !== modelIds.join('|')) {
+    sel.dataset.ids = modelIds.join('|');
+    const keep = sel.value;
+    sel.innerHTML = modelIds.map((id) => `<option>${esc(id)}</option>`).join('');
+    if (modelIds.includes(keep)) sel.value = keep;
+  }
+  $('llama-load').disabled = llamaBusy(s) !== 0 || !modelIds.length;
   $('llama-unload').disabled = llamaBusy(s) === 0;
 
   const at = $('auto-toggle');
@@ -822,6 +833,9 @@ $('pl-apply').onclick = async () => {
 
 $('llama-unload').onclick = () => act($('llama-unload'), '/api/llama/unload', null,
   {pending: 'Unloading models…', done: 'Models unloaded'});
+
+$('llama-load').onclick = () => act($('llama-load'), '/api/llama/load',
+  {model: $('llama-model').value}, {pending: 'Loading the model…', done: 'Model loaded'});
 
 document.querySelectorAll('#ml button').forEach((b) => {
   b.onclick = () => {

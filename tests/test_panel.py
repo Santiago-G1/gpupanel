@@ -1003,6 +1003,48 @@ def test_the_key_reaches_the_unload_call(monkeypatch, tmp_path):
                         {"Authorization": "Bearer secret"}, {"model": "big"})
 
 
+def test_the_key_reaches_the_load_call(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, LLAMA_API_KEY="secret")
+    seen = []
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"id": "big", "status": {"value": "unloaded"}}]}
+
+        def raise_for_status(self):
+            return None
+
+    def fake_request(method, url, **kwargs):
+        seen.append((method, url, kwargs.get("headers") or {}, kwargs.get("json"), kwargs.get("timeout")))
+        return Response()
+
+    monkeypatch.setattr(panel.httpx, "request", fake_request)
+    out = panel.llama_load()
+    assert out["model"] == "big" and out["http"] == 200 and out["seconds"] >= 0
+    method, url, headers, body, timeout = seen[-1]
+    assert (method, url) == ("POST", "http://llama.test:8080/v1/chat/completions")
+    assert headers == {"Authorization": "Bearer secret"}
+    assert body["model"] == "big" and body["max_tokens"] == 1
+    assert timeout == 240
+
+
+def test_a_loaded_model_is_not_loaded_twice(panel):
+    panel.llama_models = lambda: [{"id": "big", "status": "loaded"}]
+    posted = []
+    panel.llama_request = lambda *a, **kw: posted.append(a)
+    assert panel.llama_load() == {"model": "big", "already_loaded": True}
+    assert posted == []
+
+
+def test_an_unknown_model_is_a_404(panel):
+    panel.llama_models = lambda: [{"id": "big", "status": "unloaded"}]
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.llama_load("small")
+    assert exc.value.status_code == 404
+
+
 # --- the models folder ------------------------------------------------------
 def test_the_folder_lists_its_models(monkeypatch, tmp_path):
     panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models", AI_CTID="126")

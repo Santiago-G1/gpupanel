@@ -2681,10 +2681,35 @@ def reset_settings(_: str = Depends(require_auth)):
     return auto_snapshot()
 
 
+def llama_load(model=None):
+    """Load a model with one token; the router loads it on demand."""
+    models = llama_models()
+    if not models:
+        raise HTTPException(502, "the router publishes no models")
+    ids = [m["id"] for m in models]
+    target = model or ids[0]
+    if target not in ids:
+        raise HTTPException(404, f"the router does not serve {target}")
+    if any(m["id"] == target and str(m.get("status", "")).lower().startswith("load") for m in models):
+        return {"model": target, "already_loaded": True}
+    started = time.time()
+    r = llama_request("POST", "/v1/chat/completions", timeout=240,
+                      json={"model": target, "messages": [{"role": "user", "content": "preload"}],
+                            "max_tokens": 1, "temperature": 0})
+    r.raise_for_status()
+    return {"model": target, "http": r.status_code, "seconds": round(time.time() - started, 1)}
+
+
 @app.post("/api/llama/unload")
 def llama_unload(_: str = Depends(require_auth)):
     unloaded = llama_unload_all()
     return {"unloaded": model_names([{"id": u["model"]} for u in unloaded])}
+
+
+@app.post("/api/llama/load")
+def llama_load_api(body: dict = Body(default=None), _: str = Depends(require_auth)):
+    """Load the first served model, or the one named in the body."""
+    return llama_load((body or {}).get("model"))
 
 
 @app.get("/api/llama/logs")

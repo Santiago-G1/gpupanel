@@ -262,6 +262,7 @@ it usable from scripts.
 | `/api/power/factory` | POST | Every settable card back to its own `power.default_limit` (the manufacturer's value, not the cap a host boots with), and the saved limits are forgotten. |
 | `/api/reset` | POST | The panel's own defaults back: timers, auto-switch, and no saved power limits. The cards are left where they are. |
 | `/api/llama/unload` | POST | Unload every resident model. `409` when one is still `loading`: the router will not unload it and the card is not free yet. |
+| `/api/llama/load` | POST | Load a model with one token: the first served one, or the one in the body (`{"model": "..."}`). Blocks until the router answers; a model already loading or loaded is a no-op. |
 | `/api/llama/logs?lines=200` | GET | `journalctl` of the unit on `AI_HOST` (through `pct exec` when `AI_CTID` is set), capped at 2000 lines. |
 | `/api/comfy/{start,stop,restart}` | POST | The ComfyUI container on `AI_HOST`; skipped when `COMFY_CONTAINER` is empty. |
 | `/api/immich/ml/{start,stop,restart}` | POST | `IMMICH_ML_CONTAINER` on `IMMICH_HOST`; skipped when it is not configured. |
