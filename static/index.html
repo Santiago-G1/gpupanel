@@ -983,8 +983,27 @@ function refresh(force) {
   return run;
 }
 
+// A hidden tab does not poll: each status is several SSH round trips to the
+// card host. Coming back asks once and the loop resumes, slightly jittered so
+// several open tabs do not land on the same second.
+let pollTimer = null;
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  pollTimer = setTimeout(async () => {
+    try { await refresh(); } finally { schedulePoll(); }
+  }, 5000 + Math.random() * 500);
+}
+
+if (typeof document !== 'undefined' && document.addEventListener) {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') clearTimeout(pollTimer);
+    else { refresh(); schedulePoll(); }
+  });
+}
 refresh();
-setInterval(refresh, 5000);
+schedulePoll();
 </script>
 </body>
 </html>

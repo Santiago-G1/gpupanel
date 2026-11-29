@@ -17,3 +17,7 @@ ignore = ["E501", "B008"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+filterwarnings = [
+    # fastapi/starlette use asyncio.iscoroutinefunction, deprecated in 3.14.
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning",
+]

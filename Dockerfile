@@ -30,4 +30,4 @@ EXPOSE 8099
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD ["python", "-c", "import socket, urllib.request; h = socket.gethostbyname(socket.gethostname()); urllib.request.urlopen(f'http://{h}:8099/api/health', timeout=5)"]
 
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8099"]
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8099", "--timeout-keep-alive", "65"]
