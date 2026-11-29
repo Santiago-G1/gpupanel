@@ -1136,6 +1136,44 @@ def test_factory_limits_forget_every_card_of_a_machine_wide_setter(panel, monkey
     assert cards[1]["uuid"] not in panel.state["power_limits"]
 
 
+def test_a_consumer_reading_is_reused_within_its_ttl(panel):
+    calls = []
+    panel.cached_read("reading", 60, lambda: calls.append(1) or {"a": 1})
+    panel.cached_read("reading", 60, lambda: calls.append(1) or {"a": 1})
+    assert len(calls) == 1
+
+
+def test_a_cached_reading_is_a_copy(panel):
+    value = panel.cached_read("reading", 60, lambda: {"a": 1})
+    value["a"] = 2
+    assert panel.cached_read("reading", 60, lambda: {"a": 1}) == {"a": 1}
+
+
+def test_an_action_forgets_its_cached_reading(panel, monkeypatch):
+    monkeypatch.setattr(panel, "IMMICH", True)
+    monkeypatch.setattr(panel, "IMMICH_ML_CONTAINER", "immich")
+    monkeypatch.setattr(panel, "ssh", lambda *a, **kw: Proc("running"))
+    panel.cached_read("immich_ml", 60, lambda: "running")
+    panel.immich_ml("start")
+    assert "immich_ml" not in panel.READ_CACHE
+
+
+def test_comfy_stats_asks_for_the_api_once(panel, monkeypatch):
+    monkeypatch.setattr(panel, "COMFY_API", True)
+    monkeypatch.setattr(panel, "COMFY_URL", "http://comfy.test")
+    seen = []
+
+    def fake_get(url, **kw):
+        seen.append(url)
+        return Reply(200, {"devices": [{"name": "gpu", "vram_free": 0, "vram_total": 0}],
+                           "queue_running": [], "queue_pending": [1]})
+
+    monkeypatch.setattr(panel.httpx, "get", fake_get)
+    out = panel.comfy_stats()
+    assert out["state"] == "running" and out["queue"] == 1
+    assert len([url for url in seen if url.endswith("/system_stats")]) == 1
+
+
 # --- the models folder ------------------------------------------------------
 def test_the_folder_lists_its_models(monkeypatch, tmp_path):
     panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models", AI_CTID="126")

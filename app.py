@@ -624,14 +624,13 @@ def run(cmd, timeout=30, **kwargs):
         return subprocess.CompletedProcess(cmd, 127, "", str(exc))
 
 
-def gather_probes(jobs):
-    """Run independent probes at once and keep every answer, including failures.
+def submit_probes(jobs):
+    """Start the independent probes; the caller collects them when it needs them."""
+    return {name: PROBE_POOL.submit(job) for name, job in jobs.items()}
 
-    They are separate SSH and HTTP round trips with nothing in common, and the
-    dashboard asks for all of them every five seconds: one after another was
-    2.3 s per page load, most of it waiting.
-    """
-    futures = {name: PROBE_POOL.submit(job) for name, job in jobs.items()}
+
+def collect_probes(futures):
+    """Keep every answer, including failures, under one deadline for the batch."""
     deadline = time.monotonic() + 90
     out = {}
     for name, future in futures.items():
@@ -641,6 +640,11 @@ def gather_probes(jobs):
             future.cancel()
             out[name] = exc
     return out
+
+
+def gather_probes(jobs):
+    """Run independent probes at once and keep every answer, including failures."""
+    return collect_probes(submit_probes(jobs))
 
 
 def llama_request(method, path, **kwargs):
@@ -1243,10 +1247,37 @@ def model_names(models):
     return names
 
 
+# Reads that do not change between polls. The value is copied on the way out:
+# callers put it in the JSON answer and must not share the cached object.
+READ_CACHE = {}
+READ_LOCK = threading.Lock()
+
+
+def cached_read(key, ttl, read):
+    now = time.monotonic()
+    hit = READ_CACHE.get(key)
+    if hit and now - hit[0] < ttl:
+        return copy.deepcopy(hit[1])
+    with READ_LOCK:
+        hit = READ_CACHE.get(key)
+        now = time.monotonic()
+        if hit and now - hit[0] < ttl:
+            return copy.deepcopy(hit[1])
+        value = read()
+        READ_CACHE[key] = (now, value)
+        return copy.deepcopy(value)
+
+
+def forget_reading(*keys):
+    with READ_LOCK:
+        for key in keys:
+            READ_CACHE.pop(key, None)
+
+
 def immich_ml_state():
     if not IMMICH:
         return "unconfigured"
-    p = ssh(IMMICH_HOST, f"docker inspect -f '{{{{.State.Status}}}}' {IMMICH_ML_CONTAINER}")
+    p = ssh(IMMICH_HOST, f"docker inspect -f '{{{{.State.Status}}}}' {IMMICH_ML_CONTAINER}", timeout=8)
     return p.stdout.strip() or "unknown"
 
 
@@ -1330,13 +1361,15 @@ def comfy_release(why=None):
 def comfy_stats():
     """State from ComfyUI itself: running, how much VRAM it sees free and how
     many prompts are queued. Silently empty when the container is down."""
-    out = {"state": comfy_state()}
-    if not COMFY_API or out["state"] != "running":
-        return out
+    if not COMFY_API:
+        return {"state": comfy_state()}
     try:
         response = httpx.get(f"{COMFY_URL}/system_stats", timeout=8)
         response.raise_for_status()
         stats = response.json()
+        # The API answering is the state: no second probe of the same URL.
+        COMFY_STATE.update({"at": time.time(), "value": "running", "ttl": COMFY_STATE_TTL})
+        out = {"state": "running"}
         device = (stats.get("devices") or [{}])[0]
         out["device"] = device.get("name")
         out["type"] = device.get("type")
@@ -1348,13 +1381,16 @@ def comfy_stats():
         queue = queue.json()
         out["queue"] = len(queue.get("queue_running") or []) + len(queue.get("queue_pending") or [])
     except Exception as exc:  # noqa: BLE001 - a starting container has no API yet
-        out["error"] = str(exc)
+        out = {"state": comfy_state()}
+        if out["state"] == "running":
+            out["error"] = str(exc)
     return out
 
 
 def immich_ml(action):
     if not IMMICH:
         return {"action": action, "skipped": "Immich is not configured"}
+    forget_reading("immich_ml", "immich_ffmpeg")
     # Ninety seconds, like ComfyUI: `docker stop` waits out the container's own
     # grace period, and the default thirty gave up in the middle of it.
     p = ssh(IMMICH_HOST, f"docker {action} {IMMICH_ML_CONTAINER}", timeout=90)
@@ -1390,7 +1426,7 @@ def immich_transcode():
     """Immich's own ffmpeg settings, read from its Postgres system config."""
     if not IMMICH:
         return {}
-    p = ssh_script(IMMICH_HOST, IMMICH_CFG_SCRIPT % IMMICH_PG_CONTAINER)
+    p = ssh_script(IMMICH_HOST, IMMICH_CFG_SCRIPT % IMMICH_PG_CONTAINER, timeout=8)
     try:
         return json.loads(p.stdout).get("ffmpeg", {})
     except Exception:
@@ -1402,7 +1438,8 @@ def immich_transcode():
 def jellyfin_accel():
     if not JELLYFIN:
         return "unconfigured"
-    p = ssh(JELLYFIN_HOST, f"sed -n 's:.*<HardwareAccelerationType>\\([^<]*\\).*:\\1:p' {JELLYFIN_XML}")
+    p = ssh(JELLYFIN_HOST, f"sed -n 's:.*<HardwareAccelerationType>\\([^<]*\\).*:\\1:p' {JELLYFIN_XML}",
+            timeout=8)
     return p.stdout.strip() or "unknown"
 
 
@@ -1415,6 +1452,7 @@ def jellyfin_state():
 
 
 def jellyfin_set_accel(accel):
+    forget_reading("jellyfin_accel")
     if accel not in JELLYFIN_ACCEL_TYPES:
         raise HTTPException(400, "accel must be one of " + ", ".join(JELLYFIN_ACCEL_TYPES))
     if not JELLYFIN:
@@ -2136,6 +2174,17 @@ PROBE_LABELS = {
 
 @app.get("/api/status")
 def status(_: str = Depends(require_auth)):
+    jobs = {
+        "immich_ml": lambda: cached_read("immich_ml", 15, immich_ml_state),
+        "immich_ffmpeg": lambda: cached_read("immich_ffmpeg", 60, immich_transcode),
+        "jellyfin_accel": lambda: cached_read("jellyfin_accel", 15, jellyfin_accel),
+        "llama": llama_models,
+        "comfyui": comfy_stats,
+    }
+    if LLAMA_MODELS_DIR:
+        jobs["disk"] = models_on_disk
+    # Started before the card probe so the two overlap: they used to add up.
+    futures = submit_probes(jobs)
     gpu = gpu_status()
     out = {"gpu": gpu, "gpus": gpu.pop("gpus"), "auto": auto_snapshot()}
     probe = gpu.pop("probe", None)
@@ -2157,16 +2206,7 @@ def status(_: str = Depends(require_auth)):
         "llama_logs": bool(AI_HOST),
         "llama_models_dir": bool(LLAMA_MODELS_DIR),
     }
-    jobs = {
-        "immich_ml": immich_ml_state,
-        "immich_ffmpeg": immich_transcode,
-        "jellyfin_accel": jellyfin_accel,
-        "llama": llama_models,
-        "comfyui": comfy_stats,
-    }
-    if LLAMA_MODELS_DIR:
-        jobs["disk"] = models_on_disk
-    probes = gather_probes(jobs)
+    probes = collect_probes(futures)
     # Popped before the loop: the answers land under their own name (`llama`),
     # and this one is crossed with the router's before it is published.
     disk = probes.pop("disk", [])
