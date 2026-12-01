@@ -1215,6 +1215,82 @@ def test_the_advanced_power_control_names_the_vendor_when_indices_collide(panel)
     assert exc.value.status_code == 400 and "ambiguous" in exc.value.detail
 
 
+def test_a_corrupt_state_element_is_dropped(panel):
+    clean = panel.clean_state({
+        "gpus_events": ["boom"],
+        "gpus_known": [{"a": 1}],
+        "gpus_down": {"k": "x"},
+        "gpus_blind": [1],
+        "power_limits": {"0": "not a number"},
+    })
+    assert clean["gpus_events"] == []
+    assert clean["gpus_known"] == []
+    assert clean["gpus_down"] == {}
+    assert clean["gpus_blind"] == []
+    assert clean["power_limits"] == {}
+
+
+def test_a_corrupt_state_element_does_not_break_the_inventory(panel):
+    panel.state["gpus_down"] = {"GPU-x": 5}
+    assert panel.inventory_view([])["state"] in ("empty", "ok", "missing", "unexpected", "unknown")
+
+
+def test_a_manual_accelerator_is_not_restored_as_a_fallback(panel):
+    panel.state["jellyfin_before_llm"] = "amf"
+    panel.jellyfin_set_accel = lambda accel: {"accel": accel}
+    panel.jellyfin_accel_action("vaapi", "t")
+    assert panel.state["jellyfin_before_llm"] is None
+
+
+def test_two_different_readings_are_not_serialized(panel):
+    started = []
+    release = threading.Event()
+
+    def slow(name):
+        started.append(name)
+        release.wait(2)
+        return name
+
+    first = threading.Thread(target=lambda: panel.cached_read("a", 60, lambda: slow("a")))
+    first.start()
+    for _ in range(100):
+        if "a" in started:
+            break
+        time.sleep(0.01)
+    second = threading.Thread(target=lambda: panel.cached_read("b", 60, lambda: slow("b")))
+    second.start()
+    for _ in range(100):
+        if "b" in started:
+            break
+        time.sleep(0.01)
+    # With one global lock "b" would wait for "a" to finish.
+    assert "b" in started
+    release.set()
+    first.join(2)
+    second.join(2)
+
+
+def test_the_state_file_is_not_world_readable(panel, tmp_path, monkeypatch):
+    target = tmp_path / "auto.json"
+    monkeypatch.setattr(panel, "STATE_PATH", str(target))
+    panel.save_state()
+    assert oct(target.stat().st_mode & 0o777) == "0o600"
+
+
+def test_a_session_for_another_user_is_rejected(panel):
+    body = panel._b64e(json.dumps({"u": "other", "exp": time.time() + 60, "n": "x"}).encode())
+    sig = panel._b64e(panel.hmac.new(panel.SESSION_KEY, body.encode(), panel.hashlib.sha256).digest())
+    request = type("R", (), {"cookies": {panel.SESSION_COOKIE: body + "." + sig}})()
+    assert panel.session_payload(request) == {}
+
+
+def test_login_failures_are_not_recorded_when_the_limit_is_off(panel, monkeypatch):
+    monkeypatch.setattr(panel, "LOGIN_MAX_FAILURES", 0)
+    panel.LOGIN_FAILURES.clear()
+    panel.login_failed("1.2.3.4")
+    assert panel.LOGIN_FAILURES == {}
+
+
 # --- the models folder ------------------------------------------------------
 def test_the_folder_lists_its_models(monkeypatch, tmp_path):
     panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models", AI_CTID="126")

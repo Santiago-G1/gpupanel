@@ -454,6 +454,30 @@ def clean_state(stored):
         except (TypeError, ValueError):
             log.warning("state: dropping revoked nonce %r", nonce)
     clean["revoked"] = revoked
+    # Same for the elements: `gpus_known` is compared with `in`, the events are
+    # read with `.get`, and a string or an int there breaks the dashboard.
+    known = clean.get("gpus_known")
+    if isinstance(known, dict):
+        clean["gpus_known"] = [str(key) for key in known]
+    elif isinstance(known, list | tuple):
+        clean["gpus_known"] = [str(key) for key in known if isinstance(key, str | int)]
+    elif "gpus_known" in clean:
+        log.warning("state: dropping gpus_known=%r", clean.pop("gpus_known"))
+    if isinstance(clean.get("gpus_events"), list):
+        clean["gpus_events"] = [event for event in clean["gpus_events"] if isinstance(event, dict)]
+    if isinstance(clean.get("gpus_blind"), list):
+        clean["gpus_blind"] = [key for key in clean["gpus_blind"] if isinstance(key, str)]
+    for key, want in (("gpus_down", dict), ("gpus_aer", dict), ("gpus_names", (dict, str))):
+        if isinstance(clean.get(key), dict):
+            clean[key] = {str(k): v for k, v in clean[key].items() if isinstance(v, want)}
+    if isinstance(clean.get("power_limits"), dict):
+        limits = {}
+        for key, value in clean["power_limits"].items():
+            try:
+                limits[str(key)] = int(float(value))
+            except (TypeError, ValueError):
+                log.warning("state: dropping power limit %r=%r", key, value)
+        clean["power_limits"] = limits
     clean.setdefault("power_limits", {})
     return clean
 
@@ -500,6 +524,7 @@ def save_state():
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, STATE_PATH)
+            os.chmod(STATE_PATH, 0o600)
         except OSError as exc:
             log.warning("could not save %s: %s", STATE_PATH, exc)
 
@@ -578,6 +603,8 @@ def session_payload(request: Request) -> dict:
     if int(payload.get("exp", 0)) < time.time():
         return {}
     if payload.get("n") in state.get("revoked", {}):
+        return {}
+    if payload.get("u") != PANEL_USER:
         return {}
     return payload
 
@@ -1250,7 +1277,13 @@ def model_names(models):
 # Reads that do not change between polls. The value is copied on the way out:
 # callers put it in the JSON answer and must not share the cached object.
 READ_CACHE = {}
+READ_LOCKS = {}
 READ_LOCK = threading.Lock()
+
+
+def _read_lock(key):
+    with READ_LOCK:
+        return READ_LOCKS.setdefault(key, threading.Lock())
 
 
 def cached_read(key, ttl, read):
@@ -1258,7 +1291,9 @@ def cached_read(key, ttl, read):
     hit = READ_CACHE.get(key)
     if hit and now - hit[0] < ttl:
         return copy.deepcopy(hit[1])
-    with READ_LOCK:
+    # One lock per key: three independent SSH reads used to run one after the
+    # other behind a single global lock.
+    with _read_lock(key):
         hit = READ_CACHE.get(key)
         now = time.monotonic()
         if hit and now - hit[0] < ttl:
@@ -1269,8 +1304,8 @@ def cached_read(key, ttl, read):
 
 
 def forget_reading(*keys):
-    with READ_LOCK:
-        for key in keys:
+    for key in keys:
+        with _read_lock(key):
             READ_CACHE.pop(key, None)
 
 
@@ -1526,6 +1561,7 @@ def auto_snapshot():
 
 
 def record_action(text):
+    log.info("action: %s", text)
     state["last_action"] = text
     state["last_action_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     save_state()
@@ -1781,6 +1817,8 @@ def inventory_view(gpus, probe=None):
     down = {key: value for key, value in (state.get("gpus_down") or {}).items() if key not in keys}
     absent = []
     for key, info in down.items():
+        if not isinstance(info, dict):
+            continue
         since_ts = info.get("since_ts") or now
         absent.append({
             **info,
@@ -2064,7 +2102,14 @@ def login_throttled(where):
 
 
 def login_failed(where):
+    log.warning("login failed from %s", where)
+    if not LOGIN_MAX_FAILURES:
+        return
     with LOGIN_LOCK:
+        if len(LOGIN_FAILURES) > 4096:
+            cutoff = time.time() - LOGIN_WINDOW
+            for key in [k for k, v in LOGIN_FAILURES.items() if not v or v[-1] < cutoff]:
+                LOGIN_FAILURES.pop(key, None)
         LOGIN_FAILURES.setdefault(where, []).append(time.time())
 
 
@@ -2072,7 +2117,8 @@ def login(request: Request, body: dict):
     """The login decision, without the delay: the endpoint awaits it."""
     where = client_key(request)
     if login_throttled(where):
-        raise HTTPException(429, "too many failed logins, try again later")
+        raise HTTPException(429, "too many failed logins, try again later",
+                            headers={"Retry-After": str(LOGIN_WINDOW)})
     user = str(body.get("user") or "").strip()
     password = str(body.get("password") or "")
     ok = bool(PANEL_PASSWORD) and same_text(user, PANEL_USER) and same_text(password, PANEL_PASSWORD)
@@ -2081,6 +2127,7 @@ def login(request: Request, body: dict):
         raise HTTPException(401, "wrong user or password")
     with LOGIN_LOCK:
         LOGIN_FAILURES.pop(where, None)
+    log.info("login ok: user=%s from %s", user, where)
     response = JSONResponse({"ok": True, "user": user})
     response.set_cookie(
         SESSION_COOKIE,
@@ -2370,7 +2417,6 @@ def set_mode(mode: str, _: str = Depends(require_auth)):
         if JELLYFIN:
             attempt(result, "jellyfin", jellyfin_release_gpu, done,
                     f"Jellyfin on {accel_label(JELLYFIN_FALLBACK)}")
-        state["jellyfin_before_llm"] = None
         if COMFY:
             attempt(result, "comfyui", lambda: comfy("start"), done,
                     "ComfyUI started with the card to itself")
@@ -2851,4 +2897,7 @@ def jellyfin_accel_action(accel: str, _: str = Depends(require_auth)):
     global llm_blocked
     out = jellyfin_set_accel(accel)
     llm_blocked = False
+    # An accelerator the operator picked by hand is not a fallback to restore.
+    state["jellyfin_before_llm"] = None
+    save_state()
     return out
