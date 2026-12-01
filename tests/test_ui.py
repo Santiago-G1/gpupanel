@@ -1,5 +1,6 @@
 """The dashboard is wired by id: a missing element is a silent JavaScript error."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -81,7 +82,8 @@ def test_the_guest_pages_do_not_load_an_authenticated_asset():
     assert "/static/" not in (STATIC / "login.html").read_text()
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+@pytest.mark.skipif(shutil.which("node") is None and not os.environ.get("CI"),
+                    reason="node is not installed outside CI")
 def test_the_inline_javascript_parses(tmp_path):
     html = (STATIC / "index.html").read_text()
     script_path = tmp_path / "index.js"

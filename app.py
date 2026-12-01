@@ -598,7 +598,7 @@ def session_payload(request: Request) -> dict:
         return {}
     try:
         payload = json.loads(_b64d(body))
-    except Exception:
+    except (ValueError, TypeError):
         return {}
     if int(payload.get("exp", 0)) < time.time():
         return {}
@@ -1464,7 +1464,7 @@ def immich_transcode():
     p = ssh_script(IMMICH_HOST, IMMICH_CFG_SCRIPT % IMMICH_PG_CONTAINER, timeout=8)
     try:
         return json.loads(p.stdout).get("ffmpeg", {})
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
         log.warning("Immich: could not read its ffmpeg settings: %s",
                     (p.stdout or p.stderr).strip()[:200])
         return {"error": "could not read Immich's settings"}

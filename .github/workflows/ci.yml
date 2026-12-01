@@ -8,9 +8,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -30,6 +35,11 @@ jobs:
       - name: Install
         run: pip install -r requirements-dev.txt
 
+      # The page tests run the dashboard in node; without it they skip.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Lint
         run: ruff check .
 
@@ -38,6 +48,7 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Build the image

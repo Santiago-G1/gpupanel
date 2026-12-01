@@ -7,6 +7,7 @@ from are called with the shapes `/api/status` really sends.
 """
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -82,7 +83,8 @@ def run(tmp_path, body):
     return json.loads(result.stdout)
 
 
-pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+pytestmark = pytest.mark.skipif(shutil.which("node") is None and not os.environ.get("CI"),
+                               reason="node is not installed outside CI")
 
 
 def status(configured, **state):

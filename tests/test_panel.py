@@ -65,7 +65,7 @@ def card(**overrides):
     one = dict(CARD, **overrides)
     one["util_max"] = int(float(one["util"])) if one["util"] not in ("N/A", None) else 0
     one["power_limits"] = [one["power_limit"]]
-    one["gpus"] = [dict(one, gpus=[])] if False else [one]
+    one["gpus"] = []  # stub_gpu() fills the list; a self-reference is not JSON
     return one
 
 
