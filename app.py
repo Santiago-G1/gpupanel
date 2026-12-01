@@ -2434,7 +2434,8 @@ def _apply_power(planned):
     results = []
     for card, watts, command in settable:
         p = ssh(GPU_HOST, command)
-        entry = {"index": card.get("index"), "ok": p.returncode == 0}
+        entry = {"index": card.get("index"), "vendor": card.get("vendor"),
+                 "key": limit_key(card), "ok": p.returncode == 0}
         if p.returncode != 0:
             # The driver's own words carry the card's address and bus: the
             # operator reads them in `docker logs`, the page gets one sentence.
@@ -2448,7 +2449,7 @@ def _apply_power(planned):
         # Not a refusal: a vendor with no power cap is a different answer than
         # a card that was asked and said no.
         results.append({"index": card.get("index"), "vendor": card.get("vendor"),
-                        "skipped": "this vendor exposes no power limit"})
+                        "key": limit_key(card), "skipped": "this vendor exposes no power limit"})
     if not any(entry.get("ok") for entry in results):
         raise HTTPException(502, "no card accepted the limit")
     return results
@@ -2600,18 +2601,31 @@ def _set_power(body):
         # thousand `nvidia-smi` calls, not a setting.
         if len(advanced) > len(cards):
             raise HTTPException(400, "cards lists more entries than this host has cards")
-        by_index = {str(card.get("index")): card for card in cards}
+        by_uuid = {card.get("uuid"): card for card in cards if card.get("uuid")}
+        by_pair = {(card.get("vendor"), str(card.get("index"))): card for card in cards}
+        by_index = {}
+        for card in cards:
+            by_index.setdefault(str(card.get("index")), []).append(card)
         planned, seen = [], set()
         for entry in advanced:
             if not isinstance(entry, dict):
                 raise HTTPException(400, "every entry of cards must be an object")
             index = entry.get("index")
-            card = by_index.get(str(index))
+            card = by_uuid.get(entry.get("uuid")) if entry.get("uuid") else None
+            if card is None and entry.get("vendor"):
+                card = by_pair.get((entry.get("vendor"), str(index)))
+            if card is None and not entry.get("vendor") and not entry.get("uuid"):
+                candidates = by_index.get(str(index), [])
+                if len(candidates) > 1:
+                    raise HTTPException(400, f"GPU {index} is ambiguous on this host: "
+                                             f"send vendor or uuid")
+                card = candidates[0] if candidates else None
             if card is None:
                 raise HTTPException(400, f"this host has no card {index!r}")
-            if str(index) in seen:
+            key = limit_key(card)
+            if key in seen:
                 raise HTTPException(400, f"cards names GPU {index} twice")
-            seen.add(str(index))
+            seen.add(key)
             if card.get("power_per_card") is False:
                 # One value, every card of that vendor: pretend otherwise and the
                 # operator sets GPU 1 and silently moves GPU 0 too.
@@ -2627,13 +2641,13 @@ def _set_power(body):
                 raise HTTPException(400, f"GPU {index}: watts must be between {int(low)} and {int(high)}")
             planned.append((card, watts, power_command(card, watts)))
 
-    asked = {card.get("index"): watts for card, watts, command in planned if command}
+    asked = {limit_key(card): watts for card, watts, command in planned if command}
     results = _apply_power(planned)
     took = {}
     for card, watts, command in planned:
         if not command:
             continue
-        if any(entry.get("index") == card.get("index") and entry.get("ok") for entry in results):
+        if any(entry.get("key") == limit_key(card) and entry.get("ok") for entry in results):
             took[limit_key(card)] = watts
     if took:
         with STATE_LOCK:
@@ -2649,10 +2663,10 @@ def _set_power(body):
 
     refused = [entry["index"] for entry in results if entry.get("ok") is False]
     if advanced is None:
-        summary = f"power limit = {asked[results[0]['index']]} W"
+        summary = f"power limit = {asked[results[0]['key']]} W"
     else:
-        applied = ", ".join(f"GPU {e['index']} = {asked[e['index']]} W" for e in results
-                            if e.get("ok") and e["index"] in asked)
+        applied = ", ".join(f"GPU {e['index']} = {asked[e['key']]} W" for e in results
+                            if e.get("ok") and e["key"] in asked)
         summary = f"power limits: {applied or 'none accepted'}"
     if refused:
         summary += f" ({len(refused)} card(s) refused: {', '.join(str(i) for i in refused)})"
@@ -2660,7 +2674,7 @@ def _set_power(body):
 
     out = {"ok": not refused, "cards": results}
     if advanced is None:
-        out["watts"] = asked[results[0]["index"]]
+        out["watts"] = asked[results[0]["key"]]
     return out
 
 
@@ -2696,8 +2710,8 @@ def _power_factory():
         raise HTTPException(400, "no card on this host reports a factory power limit")
 
     results = _apply_power(planned)
-    moved = {card.get("index") for card, _, _ in planned
-             if any(entry.get("index") == card.get("index") and entry.get("ok") for entry in results)}
+    moved = {limit_key(card) for card, _, _ in planned
+             if any(entry.get("key") == limit_key(card) and entry.get("ok") for entry in results)}
     with STATE_LOCK:
         limits = state.get("power_limits")
         if not isinstance(limits, dict):
@@ -2707,7 +2721,7 @@ def _power_factory():
         for card in cards:
             # A machine-wide command moved every card with its setter; a
             # per-card command only the ones that answered.
-            if card.get("index") not in moved and card.get("setter") not in shared_setters:
+            if limit_key(card) not in moved and card.get("setter") not in shared_setters:
                 continue
             # A card that refused keeps its saved value: the operator asked for
             # it and the next start is allowed to try again.
@@ -2718,7 +2732,7 @@ def _power_factory():
     rejected = [entry["index"] for entry in results if entry.get("ok") is False]
     summary = "power limits back to factory (" + (
         ", ".join(f"GPU {card['index']} = {watts} W" for card, watts, _ in planned
-                  if card.get("index") in moved) or "none accepted") + ")"
+                  if limit_key(card) in moved) or "none accepted") + ")"
     if rejected:
         summary += f"; refused: {', '.join(str(i) for i in rejected)}"
     record_action(summary)

@@ -884,7 +884,7 @@ def test_a_card_that_refuses_the_limit_is_reported(panel, caplog):
     out = panel.set_power({"watts": 250}, "t")
 
     assert out["ok"] is False
-    assert out["cards"][0] == {"index": "0", "ok": True}
+    assert (out["cards"][0]["index"], out["cards"][0]["ok"]) == ("0", True)
     # One sentence for the page; the driver's own words carry the card's
     # address, so they only go to the log.
     assert out["cards"][1]["error"] == "the driver refused the limit"
@@ -1172,6 +1172,47 @@ def test_comfy_stats_asks_for_the_api_once(panel, monkeypatch):
     out = panel.comfy_stats()
     assert out["state"] == "running" and out["queue"] == 1
     assert len([url for url in seen if url.endswith("/system_stats")]) == 1
+
+
+def test_a_machine_with_nvidia_amd_and_intel_cards(panel):
+    sections = {
+        "tools": {"nvidia-smi": True, "amd-smi": True, "rocm-smi": False, "lspci": True},
+        "sysfs": [
+            {"bdf": "0000:01:00.0", "drm": "card0", "vendor": "0x10de", "driver": "nvidia",
+             "name": "Tesla P100-PCIE-16GB"},
+            {"bdf": "0000:03:00.0", "drm": "card1", "vendor": "0x1002", "driver": "amdgpu",
+             "name": "Radeon RX 7900 XTX", "unique_id": "AMD-1", "busy": "0", "vram_used": "0",
+             "vram_total": "25753026560", "cap": "300000000", "cap_min": "150000000",
+             "cap_max": "350000000"},
+            {"bdf": "0000:00:02.0", "drm": "card2", "vendor": "0x8086", "driver": "i915",
+             "name": "Intel UHD Graphics 770"},
+        ],
+        "nvinfo": [{"uuid": "GPU-aaa", "bdf": "0000:01:00.0"}],
+        "gpu": ["0, GPU-aaa, Tesla P100-PCIE-16GB, 580.1, 0, 16384, 0, 40, 30.0, 250.0, 250.0, 125.0, 250.0, 1328, 715, 3, 16"],
+        "procs": [],
+        "rc": {"gpu": "0", "procs": "0"},
+    }
+    cards, errors = panel.build_cards(sections)
+    assert errors == []
+    assert [c["vendor"] for c in cards] == ["nvidia", "amd", "intel"]
+    assert [c["index"] for c in cards] == ["0", "1", "2"]
+    assert cards[1]["setter"] == "amd-smi" and cards[1]["uuid"] == "AMD-1"
+    assert cards[2]["setter"] is None and cards[2]["power_settable"] is False
+
+
+def test_the_advanced_power_control_names_the_vendor_when_indices_collide(panel):
+    stub_gpu(panel,
+             card(index="0", uuid="GPU-a", vendor="nvidia"),
+             card(index="0", uuid="AMD-b", vendor="amd", setter="amd-smi",
+                  power_min="100", power_max="300"))
+    calls = []
+    panel.ssh = lambda host, command, timeout=30: calls.append(command) or Proc()
+    out = panel.set_power({"cards": [{"index": 0, "vendor": "amd", "watts": 200}]}, "t")
+    assert calls == ["amd-smi set -g 0 --power-cap 200"]
+    assert out["ok"] is True
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.set_power({"cards": [{"index": 0, "watts": 200}]}, "t")
+    assert exc.value.status_code == 400 and "ambiguous" in exc.value.detail
 
 
 # --- the models folder ------------------------------------------------------
