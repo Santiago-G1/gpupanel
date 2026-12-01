@@ -34,6 +34,8 @@ function el() {
 }
 const ctx = {
   document: {
+    body: el(),
+    visibilityState: "visible",
     getElementById: () => el(),
     querySelector: () => el(),
     querySelectorAll: () => [],
