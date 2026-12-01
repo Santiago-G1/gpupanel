@@ -386,6 +386,8 @@ def test_a_comfy_only_stop_is_still_recorded(monkeypatch, tmp_path):
     # Already in LLM priority: this tick only has ComfyUI left to move.
     monkeypatch.setattr(panel, "llm_blocked", True)
     monkeypatch.setattr(panel, "comfy_state", lambda: "running")
+    # A reachable API with an empty queue: the stop is safe.
+    monkeypatch.setattr(panel, "comfy_queue_depth", lambda: 0)
     monkeypatch.setattr(panel, "comfy", lambda action: {"action": action, "ok": True})
 
     panel.auto_tick()
@@ -1289,6 +1291,26 @@ def test_login_failures_are_not_recorded_when_the_limit_is_off(panel, monkeypatc
     panel.LOGIN_FAILURES.clear()
     panel.login_failed("1.2.3.4")
     assert panel.LOGIN_FAILURES == {}
+
+
+def test_a_release_without_the_api_leaves_comfyui_alone(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, COMFY_CONTAINER="comfyui")
+    monkeypatch.setattr(panel, "comfy_state", lambda: "running")
+    calls = []
+    monkeypatch.setattr(panel, "comfy", lambda action: calls.append(action) or {"ok": True})
+    # No COMFY_URL: the queue is unknown, and stopping on unknown kills prompts.
+    assert panel.comfy_release("idle") is False
+    assert calls == []
+
+
+def test_comfy_stats_does_not_probe_a_stopped_container(panel, monkeypatch):
+    monkeypatch.setattr(panel, "COMFY_API", True)
+    monkeypatch.setattr(panel, "COMFY_URL", "http://comfy.test")
+    panel.COMFY_STATE.update({"at": time.time(), "value": "exited", "ttl": 15})
+    calls = []
+    monkeypatch.setattr(panel.httpx, "get", lambda *a, **kw: calls.append(a))
+    assert panel.comfy_stats() == {"state": "exited"}
+    assert calls == []
 
 
 # --- the models folder ------------------------------------------------------

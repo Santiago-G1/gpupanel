@@ -1366,9 +1366,13 @@ def comfy(action):
 
 
 def comfy_queue_depth():
-    """Prompts running or waiting: stopping the container would kill them."""
+    """Prompts running or waiting: stopping the container would kill them.
+
+    No API means unknown, not empty: the timer is inert without `COMFY_URL`, and
+    a release that cannot see the queue must leave the container alone.
+    """
     if not COMFY_API:
-        return 0
+        return None
     try:
         queue = httpx.get(f"{COMFY_URL}/queue", timeout=6).json()
         return len(queue.get("queue_running") or []) + len(queue.get("queue_pending") or [])
@@ -1398,6 +1402,11 @@ def comfy_stats():
     many prompts are queued. Silently empty when the container is down."""
     if not COMFY_API:
         return {"state": comfy_state()}
+    # The cached state decides: a stopped container has no API, and probing it
+    # on every poll was 8 s of timeout.
+    known = COMFY_STATE.get("value")
+    if known and known != "running" and time.time() - COMFY_STATE.get("at", 0) < COMFY_STATE.get("ttl", COMFY_STATE_TTL):
+        return {"state": known}
     try:
         response = httpx.get(f"{COMFY_URL}/system_stats", timeout=8)
         response.raise_for_status()
@@ -1909,9 +1918,13 @@ def auto_tick():
     in_use = [m for m in models if str(m.get("status", "")).lower().startswith("load")]
     loading = [m for m in in_use if str(m.get("status", "")).lower() != "loaded"]
 
-    comfy_up = False
+    comfy_now = "unknown"
     with contextlib.suppress(Exception):
-        comfy_up = comfy_state() == "running"
+        comfy_now = comfy_state()
+    # A container's state is three-way: up, known down, or unreadable. Only the
+    # middle one frees the card; an unreadable ComfyUI may be holding VRAM.
+    comfy_up = comfy_now in ("running", "paused", "restarting")
+    comfy_unknown = not comfy_up and comfy_now not in ("exited", "created", "dead", "missing", "unconfigured")
     comfy_quiet = time.time() - note_consumer(CONSUMERS["comfyui"], comfy_up)
 
     if in_use:
@@ -1942,6 +1955,8 @@ def auto_tick():
             # prompt in flight, a container that ignored `stop`.
             if comfy_up:
                 stuck.append("ComfyUI")
+            if comfy_unknown:
+                stuck.append("ComfyUI (state unknown)")
             # Blocked only once the card really is llama.cpp's.
             llm_blocked = not stuck
             if stuck:
@@ -1961,7 +1976,7 @@ def auto_tick():
             if idle_hits >= 2:
                 idle_hits = 0
                 unloaded = llama_unload_all()
-                if unloaded and not comfy_up:
+                if unloaded and not comfy_up and not comfy_unknown:
                     back = []
                     if IMMICH:
                         try:
@@ -2369,8 +2384,14 @@ def set_mode(mode: str, _: str = Depends(require_auth)):
     result = {}
     done = []
     # ComfyUI would keep holding the card: stop it before leaving Image mode.
-    if mode in ("llm", "media", "balanced") and COMFY and comfy_state() == "running":
-        attempt(result, "comfyui", lambda: comfy("stop"), done, "ComfyUI stopped")
+    # A state that cannot be read is not a free card, and `docker stop` on a
+    # container that is already down is a no-op.
+    if mode in ("llm", "media", "balanced") and COMFY:
+        comfy_now = "unknown"
+        with contextlib.suppress(Exception):
+            comfy_now = comfy_state(force=True)
+        if comfy_now not in ("exited", "created", "dead", "missing", "unconfigured"):
+            attempt(result, "comfyui", lambda: comfy("stop"), done, "ComfyUI stopped")
 
     if mode == "llm":
         if IMMICH:
@@ -2501,7 +2522,7 @@ def _apply_power(planned):
     return results
 
 
-def restore_power_limits(attempts=6, delay=10):
+def restore_power_limits(attempts=20, delay=30):
     """Re-apply the limits this panel last set, once the card host answers.
 
     The panel starts after the machine, and `nvidia-smi` can be slow on a host
