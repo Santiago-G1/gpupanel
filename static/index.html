@@ -728,6 +728,14 @@ async function fetchAndPaint() {
     // A default of 150 W is outside the range of some cards.
     pl.value = String(Math.min(Math.max(Number(pl.value) || plMin, plMin), plMax));
   }
+  // Until the operator moves it, the slider starts where the card is: the
+  // markup's 150 W is not the limit and reads as a pending change.
+  if (!pl.dataset.touched && gpus.length) {
+    const current = Number(gpus[0].power_limit);
+    if (Number.isFinite(current)) {
+      pl.value = String(Math.min(Math.max(current, Number(pl.min)), Number(pl.max)));
+    }
+  }
   $('pl-val').textContent = pl.value + ' W';
   const procs = gpus.flatMap((x) => (x.processes || []).map((p) => ({...p, gpu: x.index})));
   $('procs').innerHTML = procs.length
@@ -837,6 +845,8 @@ $('pl-adv').onclick = () => {
 };
 
 $('pl').addEventListener('input', (e) => {
+  // From here on the value is the operator's, not a mirror of the card.
+  $('pl').dataset.touched = '1';
   $('pl-val').textContent = e.target.value + ' W';
   syncPower();
 });

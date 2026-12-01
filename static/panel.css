@@ -111,10 +111,18 @@ h2 a:hover, .k a:hover { text-decoration:underline; }
 #gpu-alert { margin-bottom:14px; }
 #gpu-alert.quiet { padding:0; background:none; border-color:transparent; }
 @media (max-width:760px){
-  .shell { grid-template-columns:1fr; }
-  .side { display:flex; gap:4px; overflow-x:auto; border-right:0;
+  /* minmax(0,1fr): a long log line must scroll inside its box, not widen the
+     whole page (a `1fr` track takes the width of its widest child). */
+  .shell { grid-template-columns:minmax(0,1fr); }
+  .side { display:flex; gap:4px; overflow-x:auto; border-right:0; min-width:0;
           border-bottom:1px solid var(--line); padding:10px 12px; }
   .side a { white-space:nowrap; }
   .side .nav-sep, .side .nav-label { display:none; }
   main { padding:16px 14px 40px; }
+  header { flex-wrap:wrap; row-gap:4px; }
+  header h1 { flex:1 1 auto; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  header .sub { margin-left:0; }
+  #updated { margin-left:auto; }
+  #gpu-name { order:9; flex:0 0 100%; font-size:12px; white-space:nowrap;
+              overflow:hidden; text-overflow:ellipsis; }
 }
