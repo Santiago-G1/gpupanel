@@ -11,6 +11,7 @@
   <span class="dot" id="dot"></span>
   <h1 id="host">GPU Control</h1>
   <span class="sub" id="gpu-name">loading…</span>
+  <span class="sub" id="updated" aria-live="polite"></span>
   <button id="logout" title="End this browser's session">Sign out</button>
 </header>
 <div class="shell">
@@ -37,7 +38,7 @@
       <span class="k">Supported range: <span id="pl-range" class="mono">—</span></span>
     </div>
     <div class="row" style="margin-top:10px">
-      <input type="range" id="pl" min="125" max="250" step="5" value="150">
+      <input type="range" id="pl" min="125" max="250" step="5" value="150" aria-label="Power limit for every settable card">
       <span class="mono" id="pl-val">150 W</span>
       <button class="pri" id="pl-apply" disabled>Apply</button>
       <button id="pl-factory" disabled>Factory limits</button>
@@ -79,7 +80,7 @@
     <div class="card">
       <div class="k">llama.cpp <span id="llama-pill" class="pill">—</span></div>
       <div id="llama-list" style="margin:10px 0"></div>
-      <select id="llama-model" class="mono" style="max-width:100%;margin:0 6px 6px 0"></select>
+      <select id="llama-model" class="mono" style="max-width:100%;margin:0 6px 6px 0" aria-label="Model to preload"></select>
       <button class="on" id="llama-load">Preload</button>
       <button class="warn" id="llama-unload">Unload every model</button>
     </div>
@@ -162,7 +163,7 @@
 </main>
 </div>
 <footer class="mono">GET /api/status · automation: Authorization: Bearer &lt;token&gt;</footer>
-<div id="msg"></div>
+<div id="msg" role="status" aria-live="polite" aria-atomic="true"></div>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -221,8 +222,15 @@ function setBusy(btn, on) {
   if (!btn) return;
   btn.classList.toggle('busy', on);
   btn.setAttribute('aria-busy', on ? 'true' : 'false');
-  if (on) { btn.dataset.prevDisabled = btn.disabled ? '1' : '0'; btn.disabled = true; }
-  else { btn.disabled = btn.dataset.prevDisabled === '1'; }
+  if (on) {
+    // Disabling the focused button drops the keyboard back to the page top.
+    btn.dataset.hadFocus = document.activeElement === btn ? '1' : '0';
+    btn.dataset.prevDisabled = btn.disabled ? '1' : '0';
+    btn.disabled = true;
+  } else {
+    btn.disabled = btn.dataset.prevDisabled === '1';
+    if (btn.dataset.hadFocus === '1') { btn.focus(); btn.dataset.hadFocus = '0'; }
+  }
 }
 
 function setGroupDisabled(selector, on) {
@@ -493,7 +501,7 @@ function renderAdvanced() {
     const value = now !== null ? now : low;
     return `<div class="row" style="margin:6px 0;gap:8px;align-items:center">
       <span class="k" style="min-width:220px"><b style="color:var(--fg)">GPU ${index}</b>${x.vendor ? ' · ' + esc(x.vendor) : ''}${x.name ? ' · ' + esc(x.name) : ''}</span>
-      <input type="range" class="pl-card" data-key="${key}" min="${low}" max="${high}" step="1" value="${value}">
+      <input type="range" class="pl-card" data-key="${key}" min="${low}" max="${high}" step="1" value="${value}" aria-label="Power limit for GPU ${index}">
       <span class="mono pl-card-val" data-key="${key}" style="min-width:56px">${value} W</span>
       <span class="k mono" style="opacity:.7">${low}–${high} W</span>
       <button class="pl-card-apply" data-key="${key}">Apply</button>
@@ -636,12 +644,18 @@ async function fetchAndPaint() {
     // A card host that does not answer is not a card set of zero: it is a host
     // problem, and the panel says which one.
     $('gpu-name').textContent = 'card host unreachable';
+    document.body.classList.add('stale');
+    $('dot').classList.add('err');
+    $('updated').textContent = 'last read failed';
     renderInventory({state: 'unreachable', count: 0, expected: 0,
       probe: {errors: [String(e.message || e)]}});
     return;
   }
   if (seq !== paintSeq) return;
   last = s;
+  document.body.classList.remove('stale');
+  $('dot').classList.remove('err');
+  $('updated').textContent = 'read ' + new Date().toLocaleTimeString();
   $('reset-settings').disabled = false;
   const g = s.gpu || {};
   const gpus = Array.isArray(s.gpus) ? s.gpus : (g.name ? [g] : []);

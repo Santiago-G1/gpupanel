@@ -1,5 +1,5 @@
 /* GPU panel: shared by the dashboard (index.html) and the guide (howto.html). */
-  :root { --bg:#0e1116; --card:#171c24; --line:#252c38; --fg:#e6e9ef; --mut:#8b95a5;
+  :root { color-scheme:dark; --bg:#0e1116; --card:#171c24; --line:#252c38; --fg:#e6e9ef; --mut:#8b95a5;
           --ok:#3fb950; --warn:#d29922; --bad:#f85149; --acc:#58a6ff; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--fg);
@@ -9,6 +9,9 @@
   header h1 { margin:0; font-size:17px; font-weight:600; letter-spacing:.2px; }
   header .dot { width:9px; height:9px; border-radius:50%; background:var(--ok); }
   header .dot.busy { background:var(--warn); animation:pulse .8s ease-in-out infinite alternate; }
+  header .dot.err { background:var(--bad); }
+  /* A failed poll must not read as fresh: the readings stay, dimmed. */
+  body.stale #gpu-cards, body.stale #procs, body.stale #llama-list { opacity:.45; }
   @keyframes pulse { from { opacity:.35; } to { opacity:1; } }
   header .sub { color:var(--mut); margin-left:auto; font-variant-numeric:tabular-nums; }
   main { padding:18px 22px 40px; }
@@ -36,6 +39,8 @@
   button.pri { background:#1f6feb; border-color:#1f6feb; }
   button.warn { background:#8b2c2c; border-color:#8b2c2c; }
   button.on { background:#238636; border-color:#238636; }
+  /* White on both backgrounds: 4.63:1, AA for the 13 px labels. */
+  button.pri, button.on { color:#fff; }
   /* Activated/toggled button: ring + dot, applied from the real backend state. */
   button[aria-pressed="true"] { background:#1f6feb; border-color:var(--acc); color:#fff;
                                box-shadow:0 0 0 3px rgba(88,166,255,.20); }
@@ -97,7 +102,7 @@
 .side a:hover { background:var(--card); color:var(--fg); }
 .side a.on { background:#1d2634; color:#fff; }
 .side .nav-label { display:block; margin:16px 0 6px; padding:0 10px; font-size:11px;
-                   text-transform:uppercase; letter-spacing:.8px; color:#5c6675; }
+                   text-transform:uppercase; letter-spacing:.8px; color:var(--mut); }
 h2, .card { scroll-margin-top:12px; }
 h2 a, .k a { color:var(--acc); text-decoration:none; }
 h2 a:hover, .k a:hover { text-decoration:underline; }
