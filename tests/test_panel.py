@@ -6,7 +6,10 @@ or a card that answers `N/A` can be exercised.
 """
 
 import asyncio
+import base64
 import json
+import os
+import re
 import subprocess
 import threading
 import time
@@ -2833,3 +2836,66 @@ def test_the_unapplied_power_limits_are_remembered_on_disk(panel, tmp_path, monk
     saved = json.loads((tmp_path / "auto.json").read_text())
     assert saved["power_limits_unapplied"] == {"GPU-b": 150}
     assert panel.auto_snapshot()["power_limits_unapplied"] == {"GPU-b": 150}
+
+
+# --- the probe's own contract -----------------------------------------------
+def test_the_probe_script_formats_nothing_the_parser_cannot_read(panel):
+    fields = panel.GPU_FIELDS.split(",")
+    assert len(fields) == len(panel.GPU_KEYS)
+    assert len(set(fields)) == len(fields)
+    # Every section the parser reads is a marker the script actually prints.
+    markers = set(re.findall(r'echo "(@@\w+)"', panel.PROBE_SCRIPT))
+    assert {"@@tools", "@@sysfs", "@@nvinfo", "@@gpu", "@@gpu_rc",
+            "@@procs", "@@procs_rc", "@@end"} <= markers
+
+
+def test_the_probe_script_is_valid_shell(panel):
+    script = panel.PROBE_SCRIPT.replace("@FIELDS@", panel.GPU_FIELDS)
+    result = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_real_ssh_transport_sends_the_probe(monkeypatch, tmp_path):
+    # Every other test stubs ssh_script: a change to the argv or to the base64
+    # pipe would break every card on the host with a green suite.
+    panel = load(monkeypatch, tmp_path)
+    argv = tmp_path / "argv.txt"
+    stdin = tmp_path / "stdin.txt"
+    fixture = tmp_path / "probe.txt"
+    fixture.write_text(probe(
+        tools={"nvidia-smi": True},
+        sysfs=[{"bdf": "0000:01:00.0", "drm": "card0", "vendor": "0x10de",
+                "driver": "nvidia", "name": "Tesla P100"}],
+        nvinfo=[{"uuid": "GPU-1111-2222", "bdf": "0000:01:00.0"}],
+        gpu_lines=[nvidia_row()],
+    ))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "ssh"
+    fake.write_text(f"""#!/bin/sh
+printf '%s\\n' "$@" > {argv}
+cat > {stdin}
+cat {fixture}
+""")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+
+    cards = panel.probe_cards()["cards"]
+
+    sent = argv.read_text().splitlines()
+    assert "--BatchMode=yes" in " ".join(sent) or "BatchMode=yes" in sent
+    assert panel.GPU_HOST in sent
+    assert sent[-1] == "base64 -d | sh"
+    decoded = base64.b64decode(stdin.read_text()).decode()
+    assert decoded == panel.PROBE_SCRIPT.replace("@FIELDS@", panel.GPU_FIELDS)
+    assert [card["uuid"] for card in cards] == ["GPU-1111-2222"]
+
+
+def test_util_max_aggregates_across_cards_through_the_parser(panel):
+    stub_probe(panel, gpu_lines=[nvidia_row(index="0", uuid="GPU-1", util="0"),
+                                 nvidia_row(index="1", uuid="GPU-2", util="55")])
+    assert panel.gpu_status()["util_max"] == 55
+
+    stub_probe(panel, gpu_lines=[nvidia_row(index="0", uuid="GPU-1", util="N/A"),
+                                 nvidia_row(index="1", uuid="GPU-2", util="0")])
+    assert panel.gpu_status()["util_max"] == 0
