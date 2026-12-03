@@ -1237,6 +1237,70 @@ def test_a_corrupt_state_element_does_not_break_the_inventory(panel):
     assert panel.inventory_view([])["state"] in ("empty", "ok", "missing", "unexpected", "unknown")
 
 
+def test_an_unusable_event_is_dropped_instead_of_500ing_the_dashboard(panel):
+    # The file is documented as hand-editable: one event without a key or with
+    # `ts` as a word used to raise inside inventory_view on every poll.
+    clean = panel.clean_state({"gpus_events": [
+        {"kind": "removed", "ts": "soon"},
+        {"kind": "removed", "key": 7, "ts": 1},
+        {"kind": "removed", "key": "GPU-1", "ts": 2},
+    ]})
+    assert [event["key"] for event in clean["gpus_events"]] == ["GPU-1"]
+
+    panel.state["gpus_events"] = [{"kind": "removed", "ts": "soon"}, {"kind": "blind"}]
+    assert panel.inventory_view([])["flapping"] == []
+
+
+def test_a_hand_edited_since_ts_is_dropped_not_subtracted(panel):
+    clean = panel.clean_state({"gpus_down": {
+        "GPU-1": {"key": "GPU-1", "since": "yesterday", "since_ts": "yesterday"},
+        "GPU-2": {"key": "GPU-2", "since": "now", "since_ts": "12.5"},
+    }})
+    assert "since_ts" not in clean["gpus_down"]["GPU-1"]
+    assert clean["gpus_down"]["GPU-2"]["since_ts"] == 12.5
+    # The absence still renders, with the timestamp it could not read as zero.
+    panel.state["gpus_down"] = clean["gpus_down"]
+    absent = panel.inventory_view([])["absent"]
+    assert {item["key"] for item in absent} == {"GPU-1", "GPU-2"}
+
+
+def test_the_previous_state_is_kept_as_a_backup_and_used_to_recover(panel, tmp_path, monkeypatch):
+    target = tmp_path / "auto.json"
+    monkeypatch.setattr(panel, "STATE_PATH", str(target))
+    panel.state["llama_idle_min"] = 77
+    panel.save_state()
+    panel.state["llama_idle_min"] = 88
+    panel.save_state()  # the backup now holds 77
+    assert (tmp_path / "auto.json.bak").exists()
+
+    target.write_text("{not json")
+    panel.state["llama_idle_min"] = 5
+    panel.load_state()
+
+    assert panel.state["llama_idle_min"] == 77
+    assert list(tmp_path.glob("auto.json.corrupt-*")), "the broken file is kept"
+
+
+def test_a_failed_save_is_visible_and_recovers(panel, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(panel, "STATE_PATH", str(tmp_path / "auto.json"))
+    real_replace = panel.os.replace
+
+    def fail(src, dst):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(panel.os, "replace", fail)
+    with caplog.at_level("WARNING"):
+        panel.save_state()
+        panel.save_state()  # the warning is not repeated on every tick
+    assert panel.STATE_WRITABLE is False
+    assert panel.STATE_SAVE_FAILURES == 2
+    assert sum("could not save" in record.getMessage() for record in caplog.records) == 1
+
+    monkeypatch.setattr(panel.os, "replace", real_replace)
+    panel.save_state()
+    assert panel.STATE_WRITABLE is True
+
+
 def test_a_manual_accelerator_is_not_restored_as_a_fallback(panel):
     panel.state["jellyfin_before_llm"] = "amf"
     panel.jellyfin_set_accel = lambda accel: {"accel": accel}
@@ -1788,6 +1852,35 @@ def test_a_probe_that_timed_out_is_not_a_card_the_driver_lost(panel):
     card = probe["cards"][0]
     assert card["driver_visible"] is None
     assert any("did not answer in 10 s" in error for error in probe["errors"])
+    # The reason is what a monitor alarms on: "wedged" is not "the host is off".
+    assert probe["reason"] == "wedged"
+
+
+def test_the_probe_reason_names_the_three_different_failures(panel):
+    panel.ssh_script = lambda host, script, timeout=60: Proc(returncode=255)
+    assert panel.probe_cards()["reason"] == "ssh"
+
+    stub_probe(panel)  # the host answers, with no card
+    assert panel.probe_cards()["reason"] == "empty"
+
+    stub_probe(panel, gpu_lines=[nvidia_row()])
+    assert panel.probe_cards()["reason"] == "ok"
+
+
+def test_a_wedged_probe_does_not_call_a_blind_card_visible(panel):
+    # `driver_visible is None` is "unknown", not "back": the previous state is
+    # kept, no recovery event is written and the flapping count does not move.
+    board = [{"uuid": "GPU-1111-2222", "name": "Tesla P100", "pci": "0000:01:00.0",
+              "index": "0", "driver_visible": False}]
+    panel.track_gpus(board)  # baseline: already blind
+    assert panel.state["gpus_blind"] == ["GPU-1111-2222"]
+    actions, events = panel.state["last_action"], list(panel.state["gpus_events"])
+
+    panel.track_gpus([{**board[0], "driver_visible": None}])  # wedged nvidia-smi
+
+    assert panel.state["gpus_blind"] == ["GPU-1111-2222"]
+    assert panel.state["gpus_events"] == events
+    assert panel.state["last_action"] == actions
 
 
 def test_a_machine_whose_cards_all_went_is_an_event_not_a_502(monkeypatch, tmp_path):
@@ -1844,7 +1937,13 @@ def test_the_amd_power_limit_goes_through_amd_smi(panel):
     panel.ssh = lambda host, command, timeout=30: calls.append(command) or Proc()
 
     assert panel.set_power({"watts": 250}, "t")["ok"] is True
-    assert calls == ["amd-smi set -g 0 --power-cap 250"]
+    # amd-smi takes a BDF, not the DRM card number: `-g 1` is another device.
+    assert calls == ["amd-smi set -g 0000:03:00.0 --power-cap 250"]
+
+
+def test_an_amd_card_without_a_pci_address_falls_back_to_its_index(panel):
+    card = {"vendor": "amd", "index": "1", "pci": "", "setter": "amd-smi"}
+    assert panel.power_command(card, 200) == "amd-smi set -g 1 --power-cap 200"
 
 
 def test_an_intel_card_has_no_power_control(panel):
@@ -1956,6 +2055,9 @@ def test_a_card_that_went_blind_is_its_own_event(panel):
 
     panel.track_gpus(board)
     assert [event["kind"] for event in panel.state["gpus_events"]] == ["blind", "visible"]
+    # A recovery is a change like any other: the action line names it instead
+    # of ending in ": ".
+    assert "GPU visible again" in panel.state["last_action"]
 
 
 def test_a_change_carries_the_kernel_lines_that_explain_it(panel):
@@ -2272,7 +2374,7 @@ def test_health_is_the_last_card_probe(panel):
     assert (body["ok"], body["probe_ok"], body["cards"]) == (True, True, 1)
     # No age: the seconds since the last probe move with the dashboard being
     # open, and that is the operator's business, not a stranger's.
-    assert set(body) == {"ok", "probe_ok", "cards", "expected", "router_ok"}
+    assert set(body) == {"ok", "probe_ok", "reason", "cards", "expected", "router_ok"}
 
 
 def test_health_is_503_when_the_probe_could_not_reach_the_host(panel):

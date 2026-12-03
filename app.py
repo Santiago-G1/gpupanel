@@ -19,6 +19,7 @@ import logging
 import os
 import secrets
 import shlex
+import shutil
 import subprocess
 import threading
 import time
@@ -330,6 +331,11 @@ SESSION_KEY = hashlib.sha256(f"session|{PANEL_PASSWORD}|{PANEL_TOKEN}".encode())
 state = copy.deepcopy(DEFAULTS)
 # Reentrant: record_action() takes it and then saves, which takes it again.
 STATE_LOCK = threading.RLock()
+# Whether the last write of the state file worked, and how many have failed.
+# A disk-full or read-only volume used to be one warning in the log while the
+# panel kept answering as if revocations and power limits were being saved.
+STATE_WRITABLE = True
+STATE_SAVE_FAILURES = 0
 # One writer at a time around read-the-card, apply, remember: two of these
 # racing leave the saved value decided by whichever command finished last, not
 # by the one the operator asked for.
@@ -431,6 +437,22 @@ MAP_STATE = ("revoked", "power_limits", "gpus_names", "gpus_down", "gpus_aer")
 LIST_STATE = ("gpus_events", "gpus_blind")
 
 
+def _usable_event(event):
+    """An event the dashboard can actually read.
+
+    The state file is documented as visible and hand-editable. One event
+    without a `key`, or with `ts` as a word, used to raise inside
+    `inventory_view` and make every `/api/status` a 500.
+    """
+    if not isinstance(event, dict) or not isinstance(event.get("key"), str):
+        return False
+    try:
+        float(event.get("ts"))
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def clean_state(stored):
     """The saved settings that still make sense, key by key."""
     clean = {k: v for k, v in stored.items() if k in DEFAULTS}
@@ -464,12 +486,22 @@ def clean_state(stored):
     elif "gpus_known" in clean:
         log.warning("state: dropping gpus_known=%r", clean.pop("gpus_known"))
     if isinstance(clean.get("gpus_events"), list):
-        clean["gpus_events"] = [event for event in clean["gpus_events"] if isinstance(event, dict)]
+        clean["gpus_events"] = [event for event in clean["gpus_events"] if _usable_event(event)]
     if isinstance(clean.get("gpus_blind"), list):
         clean["gpus_blind"] = [key for key in clean["gpus_blind"] if isinstance(key, str)]
     for key, want in (("gpus_down", dict), ("gpus_aer", dict), ("gpus_names", (dict, str))):
         if isinstance(clean.get(key), dict):
             clean[key] = {str(k): v for k, v in clean[key].items() if isinstance(v, want)}
+    if isinstance(clean.get("gpus_down"), dict):
+        for info in clean["gpus_down"].values():
+            # `since_ts` is subtracted from `now`; a hand-edited word there is
+            # an unreadable absence, so it is dropped and `since` (the text)
+            # remains what the dashboard prints.
+            since = as_number(info.get("since_ts"), None)
+            if since is None:
+                info.pop("since_ts", None)
+            else:
+                info["since_ts"] = since
     if isinstance(clean.get("power_limits"), dict):
         limits = {}
         for key, value in clean["power_limits"].items():
@@ -484,16 +516,32 @@ def clean_state(stored):
 
 def load_state():
     """Settings from the volume. A missing file is normal; a broken one is not."""
+    stored = None
+    source = STATE_PATH
     try:
         with open(STATE_PATH) as fh:
             stored = json.load(fh)
     except FileNotFoundError:
         return
     except Exception as exc:  # noqa: BLE001 - a bad file must not stop the panel
-        log.warning("ignoring %s: %s", STATE_PATH, exc)
-        return
+        # A truncated write or a hand edit that broke the JSON should not reset
+        # every setting: the previous save is one copy back.
+        backup = f"{STATE_PATH}.bak"
+        try:
+            with open(backup) as fh:
+                stored = json.load(fh)
+            source = backup
+        except Exception:  # noqa: BLE001 - the backup is best effort
+            log.warning("ignoring %s: %s", STATE_PATH, exc)
+            return
+        log.warning("%s is unreadable (%s); recovered %s", STATE_PATH, exc, backup)
+        # Keep the broken file: it is the only evidence of what went wrong.
+        try:
+            os.replace(STATE_PATH, f"{STATE_PATH}.corrupt-{int(time.time())}")
+        except OSError as rename_exc:
+            log.warning("could not keep %s: %s", STATE_PATH, rename_exc)
     if not isinstance(stored, dict):
-        log.warning("ignoring %s: not an object", STATE_PATH)
+        log.warning("ignoring %s: not an object", source)
         return
     global last_busy
     with STATE_LOCK:
@@ -507,8 +555,12 @@ def save_state():
     """Written to a temporary file and renamed: a crash must not truncate it.
 
     The endpoints run in a thread pool, so two saves can overlap; the rename is
-    atomic and the lock keeps them from writing the same temporary file.
+    atomic and the lock keeps them from writing the same temporary file. The
+    previous copy is kept as `.bak` and the directory is fsynced, so a power cut
+    leaves either the old file or the new one, and a corrupt file can be
+    recovered on the next start.
     """
+    global STATE_WRITABLE, STATE_SAVE_FAILURES
     parent = os.path.dirname(STATE_PATH) or "."
     with STATE_LOCK:
         try:
@@ -517,16 +569,37 @@ def save_state():
             log.warning("state is not serialisable: %s", exc)
             return
         tmp = f"{STATE_PATH}.tmp"
+        backup = f"{STATE_PATH}.bak"
         try:
             os.makedirs(parent, exist_ok=True)
+            if os.path.exists(STATE_PATH):
+                try:
+                    shutil.copyfile(STATE_PATH, backup)
+                except OSError as exc:
+                    # Not fatal: the new state is still written.
+                    log.warning("could not keep a backup of %s: %s", STATE_PATH, exc)
             with open(tmp, "w") as fh:
                 fh.write(blob)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, STATE_PATH)
             os.chmod(STATE_PATH, 0o600)
+            # The rename itself has to be durable: without this a power cut can
+            # leave the directory entry pointing at the old inode.
+            dir_fd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
         except OSError as exc:
-            log.warning("could not save %s: %s", STATE_PATH, exc)
+            STATE_SAVE_FAILURES += 1
+            if STATE_WRITABLE:
+                log.warning("could not save %s: %s", STATE_PATH, exc)
+            STATE_WRITABLE = False
+            return
+        if not STATE_WRITABLE:
+            log.info("state is writable again: %s", STATE_PATH)
+        STATE_WRITABLE = True
 
 
 def check_state_writable():
@@ -932,8 +1005,14 @@ def power_command(card, watts):
     index = card.get("index")
     if setter == "nvidia-smi" and index is not None:
         return f"nvidia-smi -i {index} -pl {watts}"
-    if setter == "amd-smi" and index is not None:
-        return f"amd-smi set -g {index} --power-cap {watts}"
+    if setter == "amd-smi":
+        # amd-smi's `-g` is not the DRM card number: it takes a BDF/UUID (or
+        # its own discovery-order index). Passing "card1" as "1" hits the wrong
+        # device as soon as any other DRM card exists, so the PCI address that
+        # every AMD card reports is the only safe target.
+        target = card.get("pci") or index
+        if target:
+            return f"amd-smi set -g {target} --power-cap {watts}"
     if setter == "rocm-smi":
         return f"rocm-smi --setpoweroverdrive {watts}"
     if setter == "sysfs" and card.get("drm"):
@@ -947,7 +1026,7 @@ def power_command(card, watts):
 
 # The last card probe, read by /api/health: the healthcheck runs every 30 s and
 # must not spend an SSH round trip of its own on every tick.
-PROBE_STATE = {"at": 0.0, "ok": False, "cards": 0}
+PROBE_STATE = {"at": 0.0, "ok": False, "cards": 0, "reason": "none"}
 # Older than this and the panel has not seen the host for six ticks: not healthy.
 HEALTH_PROBE_MAX_AGE = 120
 
@@ -964,6 +1043,7 @@ def probe_cards():
     text = p.stdout or ""
     if "@@end" not in text:
         detail = (p.stderr or p.stdout or "").strip().splitlines()
+        reason = "ssh"
         probe = {
             "host_ok": False,
             "cards": [],
@@ -982,6 +1062,13 @@ def probe_cards():
             for card in cards:
                 if card.get("driver_visible") is False:
                     card["driver_visible"] = None
+            reason = "wedged"
+        elif not cards:
+            # The host answered and the machine has no card: a real (and
+            # different) state, not a failure of the probe.
+            reason = "empty"
+        else:
+            reason = "ok"
         probe = {
             "host_ok": True,
             "cards": cards,
@@ -989,10 +1076,12 @@ def probe_cards():
             "tools": sections["tools"],
             "rc": sections["rc"],
         }
+    probe["reason"] = reason
     # Only a probe that reached the host counts: a host that is rebooting has to
     # turn the container unhealthy instead of leaving the last good answer in
     # place forever.
-    PROBE_STATE.update({"at": time.time(), "ok": probe["host_ok"], "cards": len(probe["cards"])})
+    PROBE_STATE.update({"at": time.time(), "ok": probe["host_ok"],
+                        "cards": len(probe["cards"]), "reason": reason})
     return probe
 
 
@@ -1000,6 +1089,7 @@ def probe_view(probe):
     """The part of a probe that belongs in /api/status: what failed and why."""
     return {
         "host_ok": probe.get("host_ok"),
+        "reason": probe.get("reason"),
         "tools": probe.get("tools") or {},
         "errors": list(probe.get("errors") or [])[:5],
         "nvidia_smi": (probe.get("rc") or {}).get("gpu"),
@@ -1661,6 +1751,13 @@ def card_changes(gpus, keys):
     known = state.get("gpus_known") or []
     blind_now = sorted(card_key(card) for card in gpus if card.get("driver_visible") is False)
     blind_before = sorted(state.get("gpus_blind") or [])
+    # `driver_visible is None` means "the driver's view is unknown", not "the
+    # card is back": a probe whose `nvidia-smi` timed out only sees the bus.
+    # Treating that as recovery dropped every blind key, wrote a false "GPU
+    # visible again" event and fed the flapping counter, so an unknown card
+    # keeps whatever the state already knew about it.
+    unknown = {card_key(card) for card in gpus if card.get("driver_visible") is None}
+    blind_now = sorted(set(blind_now) | {key for key in blind_before if key in unknown})
     return {
         "added": [card for card in gpus if card_key(card) not in known],
         "removed": [key for key in known if key not in keys],
@@ -1811,6 +1908,9 @@ def track_gpus(gpus):
             parts.append(f"{len(removed)} GPU lost: {label(listed('removed'))}")
         if went_blind:
             parts.append(f"{len(went_blind)} GPU on the bus but not in the driver: {label(listed('blind'))}")
+        if came_back:
+            # Without this the message ended in ": " when a card only recovered.
+            parts.append(f"{len(came_back)} GPU visible again: {label(listed('visible'))}")
         record_action(f"cards changed (now {len(keys)}): {'; '.join(parts)}")
 
 
@@ -1828,7 +1928,7 @@ def inventory_view(gpus, probe=None):
     for key, info in down.items():
         if not isinstance(info, dict):
             continue
-        since_ts = info.get("since_ts") or now
+        since_ts = as_number(info.get("since_ts"), now)
         absent.append({
             **info,
             "seconds": int(max(0, now - since_ts)),
@@ -1851,7 +1951,10 @@ def inventory_view(gpus, probe=None):
     # gone, and the history is the only place that remembers the difference.
     drops = {}
     for event in state.get("gpus_events") or []:
-        if event.get("kind") in ("removed", "blind") and float(event.get("ts") or 0) >= now - 3600:
+        # A hand-edited event is skipped, not allowed to 500 the dashboard.
+        if not _usable_event(event):
+            continue
+        if event.get("kind") in ("removed", "blind") and float(event["ts"]) >= now - 3600:
             drops[event["key"]] = drops.get(event["key"], 0) + 1
     flapping = []
     for key, count in drops.items():
@@ -2206,11 +2309,14 @@ def health():
     age = time.time() - PROBE_STATE["at"]
     fresh = bool(PROBE_STATE["ok"]) and age < HEALTH_PROBE_MAX_AGE
     # No age in the body: the seconds since the last probe move as soon as the
-    # dashboard is open, which is nobody else's business.
+    # dashboard is open, which is nobody else's business. The reason stays a
+    # coarse word ("ssh", "wedged", "empty", "ok") so a monitor can alarm on it
+    # without learning the panel's internals.
     return JSONResponse(
         {
             "ok": fresh,
             "probe_ok": bool(PROBE_STATE["ok"]),
+            "reason": PROBE_STATE.get("reason") or "none",
             "cards": PROBE_STATE["cards"],
             # The card host is liveness; the router is not. A router restart
             # makes the dashboard stale, and saying so without turning the
@@ -2249,6 +2355,9 @@ def status(_: str = Depends(require_auth)):
     futures = submit_probes(jobs)
     gpu = gpu_status()
     out = {"gpu": gpu, "gpus": gpu.pop("gpus"), "auto": auto_snapshot()}
+    # A promise the panel keeps: settings that say "saved" and then do not
+    # survive a restart are worse than a visible failure.
+    out["state_writable"] = STATE_WRITABLE
     probe = gpu.pop("probe", None)
     # A page load is also an observation: the set is compared here, not only on
     # the 20-second tick, so a card that just came back shows up at once.
