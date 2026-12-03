@@ -200,6 +200,9 @@ GPU_EVIDENCE = optional("GPU_EVIDENCE").strip().lower() not in ("0", "false", "n
 # How many card events the state file keeps. The newest is the one the
 # dashboard shows; the rest is what makes a flapping card visible.
 GPU_EVENTS_MAX = 50
+# How many automatic actions are kept on disk. One `last_action` answered
+# "what is it doing"; the ring answers "what did it do at 03:12".
+ACTION_HISTORY = 50
 
 # Delivered base64: the psql quoting does not survive nested shells.
 IMMICH_CFG_SCRIPT = r"""docker exec %s sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "select value from system_metadata where key = '"'"'system-config'"'"';"'"""
@@ -301,6 +304,7 @@ DEFAULTS = {
     "comfy_idle_min": 10,
     "last_action": None,
     "last_action_at": None,
+    "actions": [],
     "revoked": {},
     "jellyfin_before_llm": None,
     "gpus_known": None,
@@ -480,7 +484,7 @@ async def security_headers(request: Request, call_next):
 WHOLE_STATE = ("llama_idle_min", "ml_idle_min", "comfy_idle_min", "gpus_seq")
 REAL_STATE = ("last_busy",)
 MAP_STATE = ("revoked", "power_limits", "power_limits_unapplied", "gpus_names", "gpus_down", "gpus_aer")
-LIST_STATE = ("gpus_events", "gpus_blind")
+LIST_STATE = ("gpus_events", "gpus_blind", "actions")
 
 
 def _usable_event(event):
@@ -535,6 +539,10 @@ def clean_state(stored):
         clean["gpus_events"] = [event for event in clean["gpus_events"] if _usable_event(event)]
     if isinstance(clean.get("gpus_blind"), list):
         clean["gpus_blind"] = [key for key in clean["gpus_blind"] if isinstance(key, str)]
+    if isinstance(clean.get("actions"), list):
+        clean["actions"] = [entry for entry in clean["actions"]
+                            if isinstance(entry, dict) and isinstance(entry.get("text"), str)
+                            and as_number(entry.get("ts"), None) is not None][-ACTION_HISTORY:]
     for key, want in (("gpus_down", dict), ("gpus_aer", dict), ("gpus_names", (dict, str))):
         if isinstance(clean.get(key), dict):
             clean[key] = {str(k): v for k, v in clean[key].items() if isinstance(v, want)}
@@ -1742,13 +1750,21 @@ def auto_snapshot():
         "last_tick_error": AUTO_TICK["error"],
         "tick_failures": AUTO_TICK["failures"],
         "power_limits_unapplied": dict(state.get("power_limits_unapplied") or {}),
+        "recent_actions": list(state.get("actions") or [])[-10:],
     }
 
 
 def record_action(text):
     log.info("action: %s", text)
-    state["last_action"] = text
-    state["last_action_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    at = time.strftime("%Y-%m-%d %H:%M:%S")
+    with STATE_LOCK:
+        state["last_action"] = text
+        state["last_action_at"] = at
+        # Bounded, and on disk: the container log rotates, and the whole point
+        # of an audit line is that it is still there tomorrow.
+        history = list(state.get("actions") or [])
+        history.append({"at": at, "ts": time.time(), "text": text})
+        state["actions"] = history[-ACTION_HISTORY:]
     save_state()
 
 

@@ -67,6 +67,8 @@
     <div class="k">State: <b id="llm-mode-state" class="mono">—</b></div>
     <div class="k">Last automatic action: <b id="last-action" class="mono">—</b></div>
     <div class="k" id="panel-health" style="color:var(--bad)"></div>
+    <details style="margin-top:10px"><summary class="k">Recent automatic actions</summary>
+      <div id="actions" class="mono" style="font-size:12px;margin-top:6px"></div></details>
     <div class="row" style="margin-top:10px">
       <button id="reset-settings" disabled title="Timers and auto-switch back to their defaults. The power limits are forgotten, not applied.">Reset settings to defaults</button>
     </div>
@@ -791,6 +793,10 @@ async function fetchAndPaint() {
   if (s.state_writable === false) sick.push('settings are not being saved');
   if (autoState.last_tick_error) sick.push('the auto tick failed: ' + autoState.last_tick_error);
   $('panel-health').textContent = sick.join(' · ');
+  // Newest first: the last thing it did is the question being asked.
+  const history = Array.isArray(autoState.recent_actions) ? autoState.recent_actions : [];
+  $('actions').innerHTML = history.slice(-10).reverse()
+    .map((entry) => `<div>${esc(entry.at || '')} · ${esc(entry.text || '')}</div>`).join('');
   const jfDev = deviceLabel(str(s.jellyfin_accel));
   const moved = [];
   // The consumer's own state, not the mode flag: after a stop that failed the

@@ -301,3 +301,25 @@ def test_the_panel_says_when_its_own_state_is_not_saved(tmp_path):
     shown = run(tmp_path, body)
     assert "settings are not being saved" in shown
     assert "the auto tick failed: TimeoutError: slow" in shown
+
+
+def test_the_recent_actions_are_shown_newest_first(tmp_path):
+    body = """
+    const box = {innerHTML: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'actions' ? box : original(id));
+    const s = {gpu: {}, gpus: [], inventory: {}, configured: {},
+      immich_ml: 'unconfigured', jellyfin_accel: 'unconfigured',
+      comfyui: {state: 'unconfigured'}, llama: [], llama_counts: {},
+      auto: {recent_actions: [
+        {at: '2026-12-03 06:00:00', ts: 1, text: 'older'},
+        {at: '2026-12-03 07:00:00', ts: 2, text: 'newer'},
+      ]}};
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.innerHTML;
+    """
+    shown = run(tmp_path, body)
+    assert shown.index("newer") < shown.index("older")
+    assert "2026-12-03 07:00:00" in shown

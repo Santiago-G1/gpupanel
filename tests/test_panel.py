@@ -3014,3 +3014,39 @@ def test_an_unknown_util_with_a_process_does_not_count_as_idle(monkeypatch, tmp_
     panel.auto_tick()
 
     assert unloaded == []
+
+
+# --- audit ring -------------------------------------------------------------
+def test_actions_are_kept_in_a_bounded_ring(panel, tmp_path, monkeypatch):
+    monkeypatch.setattr(panel, "STATE_PATH", str(tmp_path / "auto.json"))
+    for n in range(panel.ACTION_HISTORY + 5):
+        panel.record_action(f"action {n}")
+
+    history = panel.state["actions"]
+    assert len(history) == panel.ACTION_HISTORY
+    assert history[-1]["text"] == f"action {panel.ACTION_HISTORY + 4}"
+    assert history[0]["text"] == "action 5"
+    assert panel.state["last_action"] == f"action {panel.ACTION_HISTORY + 4}"
+    saved = json.loads((tmp_path / "auto.json").read_text())
+    assert saved["actions"] == history
+
+
+def test_the_action_ring_survives_a_reload(panel, tmp_path, monkeypatch):
+    monkeypatch.setattr(panel, "STATE_PATH", str(tmp_path / "auto.json"))
+    panel.record_action("power limits restored: GPU 0 = 175 W")
+    panel.state["actions"] = []
+
+    panel.load_state()
+
+    assert panel.state["actions"][-1]["text"] == "power limits restored: GPU 0 = 175 W"
+    assert panel.auto_snapshot()["recent_actions"][-1]["text"] == "power limits restored: GPU 0 = 175 W"
+
+
+def test_a_hand_edited_action_is_dropped(panel):
+    clean = panel.clean_state({"actions": [
+        "not an action",
+        {"text": "no moment"},
+        {"at": "x", "ts": "soon", "text": "bad ts"},
+        {"at": "2026-12-03 07:00:00", "ts": 1.0, "text": "kept"},
+    ]})
+    assert [entry["text"] for entry in clean["actions"]] == ["kept"]
