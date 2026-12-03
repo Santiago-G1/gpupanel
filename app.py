@@ -978,6 +978,27 @@ def sysfs_card(raw, vendor, tools):
     }
 
 
+def _gpu_row(line):
+    """nvidia-smi's CSV for one card, even when its name contains a comma.
+
+    `name` is the only free-text column and the columns after it are fixed, so
+    a row that does not split into exactly `GPU_KEYS` fields is rebuilt from
+    both ends instead of being dropped as unreadable. One comma in a card name
+    used to remove that card from the dashboard.
+    """
+    raw = line.split(",")
+    parts = [value.strip() for value in raw]
+    if len(parts) == len(GPU_KEYS):
+        return parts
+    tail = len(GPU_KEYS) - 3
+    if len(parts) <= tail + 2 or tail < 0:
+        return None
+    # The raw join keeps the separator's own spacing: `Tesla P100, 16GB` does
+    # not become `Tesla P100,16GB`.
+    name = ",".join(raw[2:-tail]).strip()
+    return [parts[0], parts[1], name, *parts[-tail:]]
+
+
 def build_cards(sections):
     """One card list from the two views the probe returns, and the errors.
 
@@ -999,8 +1020,8 @@ def build_cards(sections):
     claimed = set()
 
     for line in sections["gpu"]:
-        parts = [value.strip() for value in line.split(",")]
-        if len(parts) != len(GPU_KEYS):
+        parts = _gpu_row(line)
+        if parts is None:
             if line.strip():
                 # `Unable to determine the device handle for GPU 0000:01:00.0:
                 # GPU is lost.` lands here, and it is evidence, not noise.
@@ -1026,11 +1047,14 @@ def build_cards(sections):
     by_uuid = {card.get("uuid"): card for card in cards}
     for line in sections["procs"]:
         parts = [value.strip() for value in line.split(",")]
-        if len(parts) != 4 or not parts[1].isdigit():
+        # The process name is free text too: uuid, pid, name (commas and all),
+        # memory. A name with a comma dropped the row and left the card "idle".
+        if len(parts) < 4 or not parts[1].isdigit():
             if line.strip():
                 errors.append(line.strip()[:200])
             continue
-        proc = {"pid": parts[1], "name": parts[2], "mem_mib": int(parts[3]) if parts[3].isdigit() else 0}
+        proc = {"pid": parts[1], "name": ",".join(parts[2:-1]),
+                "mem_mib": int(parts[-1]) if parts[-1].isdigit() else 0}
         target = by_uuid.get(parts[0])
         if target is not None:
             proc["gpu"] = target["index"]

@@ -3050,3 +3050,23 @@ def test_a_hand_edited_action_is_dropped(panel):
         {"at": "2026-12-03 07:00:00", "ts": 1.0, "text": "kept"},
     ]})
     assert [entry["text"] for entry in clean["actions"]] == ["kept"]
+
+
+def test_a_comma_in_a_card_name_does_not_drop_the_card(panel):
+    row = nvidia_row(name="Tesla P100, 16GB")
+    stub_probe(panel, gpu_lines=[row])
+
+    card = panel.gpu_status()["gpus"][0]
+
+    assert card["name"] == "Tesla P100, 16GB"
+    # The fields after the name are still where they belong.
+    assert (card["power_limit"], card["pcie_width"]) == ("175.00", "16")
+
+
+def test_a_comma_in_a_process_name_does_not_drop_the_process(panel):
+    stub_probe(panel, gpu_lines=[nvidia_row()],
+               proc_lines=["GPU-1111-2222, 4242, python,worker, 1024"])
+
+    proc = panel.gpu_status()["gpus"][0]["processes"][0]
+
+    assert (proc["pid"], proc["name"], proc["mem_mib"]) == ("4242", "python,worker", 1024)
