@@ -66,6 +66,7 @@
     <div class="k" style="margin-top:10px">GPU idle for <b id="idle-s" class="mono">—</b></div>
     <div class="k">State: <b id="llm-mode-state" class="mono">—</b></div>
     <div class="k">Last automatic action: <b id="last-action" class="mono">—</b></div>
+    <div class="k" id="panel-health" style="color:var(--bad)"></div>
     <div class="row" style="margin-top:10px">
       <button id="reset-settings" disabled title="Timers and auto-switch back to their defaults. The power limits are forgotten, not applied.">Reset settings to defaults</button>
     </div>
@@ -784,6 +785,12 @@ async function fetchAndPaint() {
   $('idle-s').textContent = human(autoState.idle_seconds || 0);
   $('last-action').textContent =
     autoState.last_action ? `${autoState.last_action} (${autoState.last_action_at})` : '—';
+  // The panel's own health: neither line shows in a reading, and both change
+  // what "Auto: on" means.
+  const sick = [];
+  if (s.state_writable === false) sick.push('settings are not being saved');
+  if (autoState.last_tick_error) sick.push('the auto tick failed: ' + autoState.last_tick_error);
+  $('panel-health').textContent = sick.join(' · ');
   const jfDev = deviceLabel(str(s.jellyfin_accel));
   const moved = [];
   // The consumer's own state, not the mode flag: after a stop that failed the

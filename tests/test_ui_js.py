@@ -283,3 +283,21 @@ def test_a_router_that_did_not_answer_is_unknown_not_idle(tmp_path):
     return [llamaCounts(s).unknown, deriveMode(s)];
     """
     assert run(tmp_path, body) == [True, "mixed"]
+
+
+def test_the_panel_says_when_its_own_state_is_not_saved(tmp_path):
+    body = """
+    const box = {textContent: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'panel-health' ? box : original(id));
+    const s = {gpu: {}, gpus: [], auto: {last_tick_error: 'TimeoutError: slow'}, inventory: {},
+      configured: {}, immich_ml: 'unconfigured', jellyfin_accel: 'unconfigured',
+      comfyui: {state: 'unconfigured'}, llama: [], llama_counts: {}, state_writable: false};
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.textContent;
+    """
+    shown = run(tmp_path, body)
+    assert "settings are not being saved" in shown
+    assert "the auto tick failed: TimeoutError: slow" in shown
