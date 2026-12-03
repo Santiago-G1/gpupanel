@@ -383,7 +383,8 @@ def test_auto_switch_leaves_absent_consumers_alone(panel):
 
 
 def test_a_comfy_only_stop_is_still_recorded(monkeypatch, tmp_path):
-    panel = load(monkeypatch, tmp_path, COMFY_CONTAINER="comfyui")
+    panel = load(monkeypatch, tmp_path, COMFY_CONTAINER="comfyui",
+                 COMFY_URL="http://comfy.test:8188")
     stub_gpu(panel, card(util="90"))
     panel.llama_models = lambda: [{"id": "big", "status": "loaded"}]
     # Already in LLM priority: this tick only has ComfyUI left to move.
@@ -2899,3 +2900,25 @@ def test_util_max_aggregates_across_cards_through_the_parser(panel):
     stub_probe(panel, gpu_lines=[nvidia_row(index="0", uuid="GPU-1", util="N/A"),
                                  nvidia_row(index="1", uuid="GPU-2", util="0")])
     assert panel.gpu_status()["util_max"] == 0
+
+
+def test_a_partial_mode_move_keeps_what_did_move(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, IMMICH_HOST="root@immich.test",
+                 JELLYFIN_HOST="root@jf.test", JELLYFIN_XML="/etc/jellyfin/encoding.xml")
+    stub_gpu(panel, card(util="90"))
+    panel.llama_models = lambda: [{"id": "big", "status": "loaded"}]
+    monkeypatch.setattr(panel, "immich_ml", lambda action: {"action": action, "ok": True})
+    monkeypatch.setattr(panel, "jellyfin_release_gpu",
+                        lambda: (_ for _ in ()).throw(panel.HTTPException(502, "no")))
+
+    panel.auto_tick()
+
+    # The card is not free, but Immich ML really was stopped: the line says both.
+    assert panel.state["last_action"] == (
+        "LLM in use: Jellyfin still on the card, retrying (moved: Immich ML stopped)")
+
+
+def test_comfy_release_is_inert_without_an_api(panel):
+    # No API means the queue is unknown; stopping would kill a prompt.
+    assert panel.COMFY_API is False
+    assert panel.comfy_release("idle") is False

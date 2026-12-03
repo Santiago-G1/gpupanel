@@ -400,6 +400,8 @@ async def lifespan(_app: FastAPI):
     """Load the saved settings and start the auto-switch tick."""
     load_state()
     check_state_writable()
+    if COMFY and not COMFY_API:
+        log.info("ComfyUI: COMFY_URL is not set, so the idle release cannot see its queue")
     threading.Thread(target=restore_power_limits, name="restore-power", daemon=True).start()
     task = asyncio.create_task(auto_loop())
     try:
@@ -1523,6 +1525,10 @@ def comfy_queue_depth():
 
 def comfy_release(why=None):
     """Stop ComfyUI (only when idle) and hand the card back."""
+    if not COMFY_API:
+        # Without the API the queue is unknown, and stopping would kill a
+        # prompt. The timer is inert, not a warning every twenty seconds.
+        return False
     depth = comfy_queue_depth()
     if depth is None:
         log.warning("ComfyUI: could not read its queue, leaving it alone")
@@ -2124,7 +2130,10 @@ def auto_tick():
             # Blocked only once the card really is llama.cpp's.
             llm_blocked = not stuck
             if stuck:
-                record_action(f"LLM in use: {', '.join(stuck)} still on the card, retrying")
+                # What did move is part of the record: clearing `done` kept the
+                # line from claiming a free card, but also erased a real stop.
+                moved = f" (moved: {', '.join(done)})" if done else ""
+                record_action(f"LLM in use: {', '.join(stuck)} still on the card, retrying{moved}")
                 done.clear()
         # Outside the `llm_blocked` check: a ComfyUI that was stopped on a later
         # tick still happened, and the last-action line is the only record of it.
