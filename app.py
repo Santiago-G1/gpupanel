@@ -312,6 +312,10 @@ DEFAULTS = {
     "gpus_seq": 0,
     # Per card: the limit the panel last set, so a restart does not lose it.
     "power_limits": {},
+    # Limits the boot-time restore could not apply (a card still initialising):
+    # kept so a later tick retries instead of saying "350 W" while the card
+    # runs 250 W.
+    "power_limits_unapplied": {},
     "gpus_aer": {},
     "last_busy": None,
 }
@@ -341,6 +345,9 @@ STATE_SAVE_FAILURES = 0
 # racing leave the saved value decided by whichever command finished last, not
 # by the one the operator asked for.
 POWER_LOCK = threading.Lock()
+# One restore (or retry) at a time: the boot thread and a later tick must not
+# both drive the same card, and the flag is what stops a retry per tick.
+POWER_RESTORE = {"running": False}
 # One kernel-evidence SSH at a time. The dashboard polls every 5 s, and every
 # caller that sees a change before one of them has recorded it would otherwise
 # run its own `journalctl` of up to 20 s on a host whose card is falling off
@@ -443,7 +450,7 @@ async def security_headers(request: Request, call_next):
 # of ending the start or failing every tick.
 WHOLE_STATE = ("llama_idle_min", "ml_idle_min", "comfy_idle_min", "gpus_seq")
 REAL_STATE = ("last_busy",)
-MAP_STATE = ("revoked", "power_limits", "gpus_names", "gpus_down", "gpus_aer")
+MAP_STATE = ("revoked", "power_limits", "power_limits_unapplied", "gpus_names", "gpus_down", "gpus_aer")
 LIST_STATE = ("gpus_events", "gpus_blind")
 
 
@@ -1557,13 +1564,14 @@ def immich_ml_queue_active():
         log.warning("Immich: could not read the ML queues, leaving it alone: %s",
                     (p.stderr or "").strip()[:120])
         return None
-    total, seen = 0, False
-    for line in p.stdout.split():
-        if line.isdigit():
-            total += int(line)
-            seen = True
-    # No number at all is a failed read, not an idle queue.
-    return total if seen else None
+    numbers = [int(line) for line in p.stdout.split() if line.isdigit()]
+    # Two numbers per queue (active + wait). A partial answer is a failed read,
+    # not a queue of zero: returning an undercount stopped Immich mid-job.
+    if len(numbers) != 2 * len(IMMICH_ML_QUEUES):
+        log.warning("Immich: partial ML queue read, leaving it alone: %s",
+                    (p.stdout or "").strip()[:120])
+        return None
+    return sum(numbers)
 
 
 def immich_transcode():
@@ -1672,6 +1680,7 @@ def auto_snapshot():
         "last_tick_age": int(time.time() - AUTO_TICK["at"]) if AUTO_TICK["at"] else None,
         "last_tick_error": AUTO_TICK["error"],
         "tick_failures": AUTO_TICK["failures"],
+        "power_limits_unapplied": dict(state.get("power_limits_unapplied") or {}),
     }
 
 
@@ -2013,6 +2022,9 @@ def auto_tick():
     # Before the switch logic and whatever it decides: the inventory has to be
     # kept even when the auto mode is off.
     track_gpus(gpu["gpus"])
+    # A saved limit the boot restore could not apply is retried here, off the
+    # tick's thread, instead of being abandoned for the process lifetime.
+    retry_power_limits(gpu)
     util = gpu["util_max"]
     if util > 0:
         last_busy = time.time()
@@ -2780,20 +2792,52 @@ def restore_power_limits(attempts=20, delay=30):
     """
     with STATE_LOCK:
         pending = list(state.get("power_limits") or {})
-    for attempt in range(attempts):
-        if not pending:
+    POWER_RESTORE["running"] = True
+    try:
+        for attempt in range(attempts):
+            if not pending:
+                return
+            if attempt:
+                time.sleep(delay)
+            try:
+                with POWER_LOCK:
+                    pending = _restore_power_limits(pending, attempt, attempts)
+            except Exception as exc:  # noqa: BLE001 - the dashboard must come up anyway
+                log.warning("power limits: %s (attempt %d/%d)", exc, attempt + 1, attempts)
+            _mark_power_pending(pending)
+        if pending:
+            log.warning("power limits: %d card(s) not applied in %d attempts: %s",
+                        len(pending), attempts, ", ".join(pending))
+            record_action(f"power limits: {len(pending)} card(s) not applied")
+    finally:
+        POWER_RESTORE["running"] = False
+
+
+def _mark_power_pending(pending):
+    """Remember, on disk, the limits that still need a card.
+
+    The restore thread gives up after its attempts; without this a limit the
+    host refused while the driver was still initialising was lost for the
+    process lifetime while the saved value kept saying it applied.
+    """
+    with STATE_LOCK:
+        saved = state.get("power_limits") or {}
+        left = {key: saved[key] for key in pending if key in saved}
+        if state.get("power_limits_unapplied") == left:
             return
-        if attempt:
-            time.sleep(delay)
-        try:
-            with POWER_LOCK:
-                pending = _restore_power_limits(pending, attempt, attempts)
-        except Exception as exc:  # noqa: BLE001 - the dashboard must come up anyway
-            log.warning("power limits: %s (attempt %d/%d)", exc, attempt + 1, attempts)
-    if pending:
-        log.warning("power limits: %d card(s) not applied in %d attempts: %s",
-                    len(pending), attempts, ", ".join(pending))
-        record_action(f"power limits: {len(pending)} card(s) not applied")
+        state["power_limits_unapplied"] = left
+    save_state()
+
+
+def retry_power_limits(gpu):
+    """One restore attempt from the tick, never two at once and never blocking."""
+    with STATE_LOCK:
+        pending = dict(state.get("power_limits_unapplied") or {})
+    if not pending or POWER_RESTORE["running"] or not gpu.get("gpus"):
+        return
+    POWER_RESTORE["running"] = True
+    threading.Thread(target=restore_power_limits, kwargs={"attempts": 1, "delay": 0},
+                     name="retry-power", daemon=True).start()
 
 
 def _restore_power_limits(pending, attempt, attempts):

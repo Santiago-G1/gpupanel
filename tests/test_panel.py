@@ -2780,3 +2780,56 @@ def test_metrics_drops_the_card_series_after_a_failed_probe(panel):
     body = panel.metrics_text()
     assert 'gpu_panel_probe_up{reason="ssh"} 0' in body
     assert "gpu_panel_gpu_utilization_ratio{" not in body
+
+
+def test_a_partial_queue_read_is_unknown_not_idle(monkeypatch, tmp_path):
+    # Two numbers per queue: with one line missing, the sum was an undercount
+    # and a zero there stopped Immich ML while its job was still running.
+    panel = load(monkeypatch, tmp_path, IMMICH_HOST="immich.test")
+    panel.ssh_script = lambda host, script, timeout=60: Proc("0 0\n0 0\n0\n")
+
+    assert panel.immich_ml_queue_active() is None
+
+    panel.ssh_script = lambda host, script, timeout=60: Proc("0 1\n2 0\n0 0\n")
+    assert panel.immich_ml_queue_active() == 3
+
+
+def test_power_limits_left_pending_are_saved_and_retried(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path)
+    panel.state["power_limits"] = {"GPU-a": 175}
+    panel.state["power_limits_unapplied"] = {"GPU-a": 175}
+    panel.state["gpus_known"] = ["GPU-a", "GPU-b"]
+    panel.POWER_RESTORE["running"] = False
+
+    started = []
+    monkeypatch.setattr(panel, "restore_power_limits",
+                        lambda **kwargs: started.append(kwargs))
+
+    class Immediate:
+        def __init__(self, target=None, kwargs=None, **rest):
+            self.target, self.kwargs = target, kwargs or {}
+
+        def start(self):
+            self.target(**self.kwargs)
+
+    monkeypatch.setattr(panel.threading, "Thread", Immediate)
+    panel.retry_power_limits({"gpus": [{"uuid": "GPU-a"}, {"uuid": "GPU-b"}]})
+
+    assert started == [{"attempts": 1, "delay": 0}]
+    assert panel.POWER_RESTORE["running"] is True
+
+    started.clear()
+    panel.retry_power_limits({"gpus": [{"uuid": "GPU-a"}]})
+    assert started == []
+
+
+def test_the_unapplied_power_limits_are_remembered_on_disk(panel, tmp_path, monkeypatch):
+    monkeypatch.setattr(panel, "STATE_PATH", str(tmp_path / "auto.json"))
+    panel.state["power_limits"] = {"GPU-a": 175, "GPU-b": 150}
+
+    panel._mark_power_pending(["GPU-b"])
+
+    assert panel.state["power_limits_unapplied"] == {"GPU-b": 150}
+    saved = json.loads((tmp_path / "auto.json").read_text())
+    assert saved["power_limits_unapplied"] == {"GPU-b": 150}
+    assert panel.auto_snapshot()["power_limits_unapplied"] == {"GPU-b": 150}
