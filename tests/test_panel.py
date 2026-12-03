@@ -2697,3 +2697,86 @@ def test_the_slow_readings_are_refreshed_off_the_request_path(monkeypatch, tmp_p
 
     # Both are asked for, and a folder that fails does not stop the next tick.
     assert calls == [("disk", True), ("comfy", False)]
+
+
+# --- what the panel says about itself ---------------------------------------
+def fake_request(headers=None):
+    """A request with just the headers has_bearer reads."""
+    return type("R", (), {"headers": headers or {}})()
+
+
+def test_the_auto_tick_heartbeat_and_error_are_in_the_status(panel):
+    panel.AUTO_TICK.update({"at": 123.0, "error": "TimeoutError: the tick hung", "failures": 2})
+
+    snap = panel.auto_snapshot()
+
+    assert (snap["last_tick_at"], snap["last_tick_error"], snap["tick_failures"]) == (
+        123.0, "TimeoutError: the tick hung", 2)
+    assert snap["last_tick_age"] is not None
+
+
+def test_a_failing_consumer_probe_warns_once_and_recovers(panel, caplog):
+    # A failing consumer used to log once per 5 s poll: the 30 MB container log
+    # rotated in days and took the action history with it.
+    stub_probe(panel, gpu_lines=[nvidia_row()])
+
+    def down():
+        raise RuntimeError("immich host is down")
+
+    panel.immich_ml_state = down
+    with caplog.at_level("WARNING"):
+        first = panel.status("t")
+        panel.status("t")
+
+    assert first["immich_ml"] == {"error": "Immich ML did not answer"}
+    assert sum("immich_ml probe failed" in record.getMessage() for record in caplog.records) == 1
+
+    panel.immich_ml_state = lambda: "running"
+    panel.forget_reading("immich_ml")
+    with caplog.at_level("INFO"):
+        recovered = panel.status("t")
+    assert recovered["immich_ml"] == "running"
+    assert any("immich_ml probe answers again" in record.getMessage() for record in caplog.records)
+
+
+def test_metrics_needs_the_bearer_token(panel):
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.metrics(fake_request())
+    assert exc.value.status_code == 401
+
+    response = panel.metrics(fake_request({"authorization": "Bearer token"}))
+    assert response.status_code == 200
+    assert response.media_type == "text/plain; version=0.0.4; charset=utf-8"
+
+
+def test_metrics_renders_from_the_last_answer_without_probing(panel):
+    stub_probe(panel, gpu_lines=[nvidia_row()])
+    panel.gpu_status()
+    panel.status("t")
+
+    def no_probe(*args, **kwargs):
+        raise AssertionError("the scrape path probed the host")
+
+    panel.ssh = no_probe
+    panel.ssh_script = no_probe
+    body = panel.metrics_text()
+
+    assert 'gpu_panel_probe_up{reason="ok"} 1' in body
+    assert 'gpu_panel_gpu_utilization_ratio{gpu="GPU-1111-2222",vendor="nvidia",index="0"} 0' in body
+    assert "gpu_panel_state_writable 1" in body
+    assert "gpu_panel_consumer_up" in body
+    assert body.endswith("\n")
+
+
+def test_metrics_drops_the_card_series_after_a_failed_probe(panel):
+    stub_probe(panel, gpu_lines=[nvidia_row()])
+    panel.gpu_status()
+    panel.status("t")
+
+    panel.ssh_script = lambda host, script, timeout=60: Proc(returncode=255)
+    with pytest.raises(panel.HTTPException):
+        panel.status("t")
+
+    body = panel.metrics_text()
+    assert 'gpu_panel_probe_up{reason="ssh"} 0' in body
+    assert "gpu_panel_gpu_utilization_ratio{" not in body

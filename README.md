@@ -253,9 +253,10 @@ it usable from scripts.
 
 | Endpoint | Method | What it does |
 | --- | --- | --- |
-| `/api/health` | GET | `ok`, `probe_ok`, `cards`, `expected` and `router_ok`, answered from the last card probe and with no SSH of its own. **No auth**, because the container's own healthcheck is the caller: it says whether the panel can still see the card host. `router_ok` is the last `/v1/models` read: a router that is down makes every reading stale, but it is not the card host being gone, so it does not change the status code. |
+| `/api/health` | GET | `ok`, `probe_ok`, `reason`, `cards`, `expected` and `router_ok`, answered from the last card probe and with no SSH of its own. **No auth**, because the container's own healthcheck is the caller: it says whether the panel can still see the card host. `router_ok` is the last `/v1/models` read: a router that is down makes every reading stale, but it is not the card host being gone, so it does not change the status code. |
 | `/api/session` | GET | Who the caller is. The only probe that never leaves the container. |
-| `/api/status` | GET | Every card the host reports, the processes on them attributed by UUID, `inventory` (cards vs expected), `configured` (which consumers exist here), `auto`, Immich, Jellyfin, the router's models, the folder's models and ComfyUI's stats. |
+| `/api/status` | GET | Every card the host reports, the processes on them attributed by UUID, `inventory` (cards vs expected), `configured` (which consumers exist here), `auto` (including the tick's heartbeat and last error), `state_writable`, Immich, Jellyfin, the router's models, the folder's models and ComfyUI's stats. |
+| `/metrics` | GET | Prometheus text exposition built from the last `/api/status`: card utilization/VRAM/temperature/power, consumer state, probe and tick counters, and `state_writable`. Bearer token only, no browser session, and it never probes the host: a scrape costs no SSH. |
 | `/api/mode/{llm,media,balanced,image}` | POST | The table above. |
 | `/api/auto` | POST | `enabled` and the three idle timers, `0…1440` minutes. |
 | `/api/power` | POST | The vendor's own command per card (`nvidia-smi -i <index> -pl`, `amd-smi set --power-cap`), bounded by what the cards report. `{"watts": 175}` is the single slider; `{"cards": [{"index": 0, "watts": 150}]}` changes one card at a time, each checked against its own range. The answer says which ones refused and which ones a vendor exposes no limit for. |

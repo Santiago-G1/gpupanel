@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 
 import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -320,7 +320,8 @@ DEFAULTS = {
 # Uvicorn configures its own loggers and nothing configures this one, so
 # `log.info` would go nowhere: the boot-time limit restore has to be readable in
 # `docker logs` or nobody can tell it happened.
-logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+logging.basicConfig(level=logging.INFO, datefmt="%Y-%m-%dT%H:%M:%S%z",
+                    format="%(asctime)s %(levelname)s %(name)s[%(threadName)s]: %(message)s")
 log = logging.getLogger("gpu-panel")
 
 # Derived from the credentials: rotating either one logs every browser out.
@@ -377,6 +378,15 @@ def note_consumer(track, up, now=None):
 # Whether the last card probe failed, so an unreachable host costs one log line
 # instead of one per poll while the dashboard is open.
 probe_failing = False
+# The auto tick's heartbeat and per-consumer probe counters. `/api/status` only
+# says "Auto: on" from the saved flag, so a dead tick used to look like a quiet
+# one; and a failing consumer probe logged once per 5 s poll, which rotates the
+# 30 MB container log away in days and takes the action history with it.
+AUTO_TICK = {"at": 0.0, "error": None, "failures": 0}
+PROBE_FAILING = {}
+PROBE_FAILURES = {}
+# The last /api/status answer, for /metrics: a scrape never touches SSH.
+LAST_STATUS = {}
 
 @contextlib.asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -1656,6 +1666,12 @@ def auto_snapshot():
         "last_action_at": state.get("last_action_at"),
         "idle_seconds": int(time.time() - last_busy),
         "llm_blocked": llm_blocked,
+        # The loop's own health: without it "Auto: on" and "the tick died an
+        # hour ago" rendered exactly the same.
+        "last_tick_at": AUTO_TICK["at"] or None,
+        "last_tick_age": int(time.time() - AUTO_TICK["at"]) if AUTO_TICK["at"] else None,
+        "last_tick_error": AUTO_TICK["error"],
+        "tick_failures": AUTO_TICK["failures"],
     }
 
 
@@ -2143,10 +2159,17 @@ async def auto_loop():
     while True:
         try:
             await asyncio.to_thread(auto_tick)
-        except Exception:  # noqa: BLE001 - one bad tick must not end the loop
+        except Exception as exc:  # noqa: BLE001 - one bad tick must not end the loop
             # Swallowed, this used to leave the auto switch dead with the page
-            # still showing "Auto: on".
+            # still showing "Auto: on". The message is kept for `/api/status`.
+            AUTO_TICK["failures"] += 1
+            AUTO_TICK["error"] = f"{type(exc).__name__}: {exc}"[:200]
             log.exception("the auto switch tick failed")
+        else:
+            AUTO_TICK["error"] = None
+        finally:
+            # Liveness, not success: a loop that keeps failing still updates it.
+            AUTO_TICK["at"] = time.time()
         try:
             await asyncio.to_thread(refresh_slow_readings)
         except Exception:  # noqa: BLE001 - a warm-up is best effort
@@ -2385,9 +2408,16 @@ def status(_: str = Depends(require_auth)):
         # Each answer is kept, including the ones that are exceptions: a probe
         # that failed is a reading too, and it is not worth a 500.
         if isinstance(value, Exception):
-            log.warning("%s probe failed: %s", key, value)
+            PROBE_FAILURES[key] = PROBE_FAILURES.get(key, 0) + 1
+            # Once per failure, not once per 5 s poll: the log is the only
+            # record of the actions, and this used to rotate it away in days.
+            if not PROBE_FAILING.get(key):
+                log.warning("%s probe failed: %s", key, value)
+                PROBE_FAILING[key] = True
             out[key] = {"error": f"{PROBE_LABELS.get(key, key)} did not answer"}
         else:
+            if PROBE_FAILING.pop(key, None):
+                log.info("%s probe answers again", key)
             out[key] = value
 
     models = out.get("llama")
@@ -2415,7 +2445,112 @@ def status(_: str = Depends(require_auth)):
     elif "error" in comfyui and "state" not in comfyui:
         out["comfyui"] = {"state": "unknown", **comfyui}
     out["comfyui"]["url"] = COMFY_UI_URL
+    # The scrape path reads this and never probes: Prometheus must not add an
+    # SSH round trip to a host the dashboard already asks every five seconds.
+    global LAST_STATUS
+    LAST_STATUS = out
     return out
+
+
+# --- metrics ---------------------------------------------------------------
+# Hand-rendered text exposition: the whole point of this panel is to add no
+# service, and a scrape must never cost an SSH round trip.
+def _label(value):
+    """A Prometheus label value: the three characters the format escapes."""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _reading(value):
+    """A card reading as a float, or None when the card reported no number."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+GPU_METRICS = (
+    ("gpu_panel_gpu_utilization_ratio", "GPU utilization, 0 to 1.", "util", 0.01),
+    ("gpu_panel_gpu_memory_used_bytes", "VRAM in use, in bytes.", "mem_used", 1048576.0),
+    ("gpu_panel_gpu_memory_total_bytes", "VRAM total, in bytes.", "mem_total", 1048576.0),
+    ("gpu_panel_gpu_temperature_celsius", "GPU temperature, in Celsius.", "temp", 1.0),
+    ("gpu_panel_gpu_power_draw_watts", "GPU power draw, in watts.", "power_draw", 1.0),
+    ("gpu_panel_gpu_power_limit_watts", "GPU power limit, in watts.", "power_limit", 1.0),
+)
+
+
+def metrics_text():
+    """The last answer as Prometheus text: no probe, no SSH, no lock."""
+    last = LAST_STATUS or {}
+    ok = bool(PROBE_STATE["ok"])
+    lines = [
+        "# HELP gpu_panel_up 1 while the panel is serving.",
+        "# TYPE gpu_panel_up gauge",
+        "gpu_panel_up 1",
+        "# HELP gpu_panel_probe_up 1 when the last card probe reached the host.",
+        "# TYPE gpu_panel_probe_up gauge",
+        f'gpu_panel_probe_up{{reason="{_label(PROBE_STATE.get("reason") or "none")}"}} {1 if ok else 0}',
+        "# HELP gpu_panel_probe_last_success_timestamp_seconds Unix time of the last successful probe.",
+        "# TYPE gpu_panel_probe_last_success_timestamp_seconds gauge",
+        f"gpu_panel_probe_last_success_timestamp_seconds {PROBE_STATE['at'] if ok else 0}",
+        "# HELP gpu_panel_cards Cards the last successful probe returned.",
+        "# TYPE gpu_panel_cards gauge",
+        f"gpu_panel_cards {int(PROBE_STATE['cards'] or 0)}",
+        "# HELP gpu_panel_state_writable 1 when the state file can be written.",
+        "# TYPE gpu_panel_state_writable gauge",
+        f"gpu_panel_state_writable {1 if STATE_WRITABLE else 0}",
+        "# HELP gpu_panel_auto_enabled 1 when the autonomous switch is enabled.",
+        "# TYPE gpu_panel_auto_enabled gauge",
+        f"gpu_panel_auto_enabled {1 if (last.get('auto') or {}).get('enabled') else 0}",
+        "# HELP gpu_panel_auto_last_tick_timestamp_seconds Unix time of the last auto tick.",
+        "# TYPE gpu_panel_auto_last_tick_timestamp_seconds gauge",
+        f"gpu_panel_auto_last_tick_timestamp_seconds {AUTO_TICK['at']}",
+        "# HELP gpu_panel_auto_tick_failures_total Auto ticks that raised.",
+        "# TYPE gpu_panel_auto_tick_failures_total counter",
+        f"gpu_panel_auto_tick_failures_total {AUTO_TICK['failures']}",
+        "# HELP gpu_panel_probe_failures_total Consumer probe answers that raised.",
+        "# TYPE gpu_panel_probe_failures_total counter",
+    ]
+    for key, count in sorted(PROBE_FAILURES.items()):
+        lines.append(f'gpu_panel_probe_failures_total{{probe="{_label(key)}"}} {count}')
+    lines += ["# HELP gpu_panel_consumer_up 1 when the consumer is using the card.",
+              "# TYPE gpu_panel_consumer_up gauge"]
+    consumers = {}
+    ml = last.get("immich_ml")
+    if isinstance(ml, str) and ml:
+        consumers["immich_ml"] = 1 if ml == "running" else 0
+    comfy = last.get("comfyui")
+    if isinstance(comfy, dict) and comfy.get("state") not in (None, "unknown"):
+        consumers["comfyui"] = 1 if comfy.get("state") == "running" else 0
+    jf = last.get("jellyfin_accel")
+    if isinstance(jf, str) and jf and jf != "unknown":
+        consumers["jellyfin"] = 1 if jf not in ("none", "unconfigured", JELLYFIN_FALLBACK) else 0
+    for key, value in consumers.items():
+        lines.append(f'gpu_panel_consumer_up{{consumer="{_label(key)}"}} {value}')
+    # A failed probe must not leave the last good readings looking current.
+    gpus = (last.get("gpus") or []) if ok else []
+    for name, help_text, field, scale in GPU_METRICS:
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} gauge")
+        for card in gpus if isinstance(gpus, list) else []:
+            value = _reading(card.get(field))
+            if value is None:
+                continue
+            labels = (f'gpu="{_label(card_key(card))}",vendor="{_label(card.get("vendor") or "unknown")}",'
+                      f'index="{_label(card.get("index") or "")}"')
+            lines.append(f"{name}{{{labels}}} {value * scale:.6g}")
+    return "\n".join(lines) + "\n"
+
+
+@app.get("/metrics")
+def metrics(request: Request):
+    """Prometheus exposition, for the bearer token only: no browser session.
+
+    Scrapers send the token; a browser that happens to be logged in does not
+    get the card inventory from a URL that ends up in proxy logs.
+    """
+    if not has_bearer(request):
+        raise HTTPException(401, "a bearer token is required")
+    return PlainTextResponse(metrics_text(), media_type="text/plain; version=0.0.4; charset=utf-8")
 
 
 def attempt(result, key, action, done, label=None):
