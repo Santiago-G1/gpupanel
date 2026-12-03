@@ -465,6 +465,11 @@ async def security_headers(request: Request, call_next):
         response.headers.setdefault(name, value)
     if path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-store")
+    # Only over TLS: a browser ignores HSTS on a plain-HTTP answer, and the
+    # header is what pins the proxy's certificate for a year.
+    if is_https(request):
+        response.headers.setdefault("Strict-Transport-Security",
+                                    "max-age=31536000; includeSubDomains")
     return response
 
 
@@ -1157,16 +1162,19 @@ def single_card(cards, probe=None):
         empty = dict.fromkeys(GPU_KEYS, "N/A")
         empty.update({
             "index": None, "uuid": None, "name": "no cards", "driver": "", "vendor": None,
-            "pci": "", "processes": [], "util_max": 0, "power_limits": [], "gpus": [],
+            "pci": "", "processes": [], "util_max": 0, "busy": False, "power_limits": [], "gpus": [],
             "power_settable": False, "bus_visible": None, "driver_visible": None,
         })
         if probe is not None:
             empty["probe"] = probe_view(probe)
         return empty
     gpu = dict(cards[0])
-    # A card is busy if any card is busy. `N/A` counts as idle here: nothing is
-    # being computed, and it must not be read as a number.
+    # A card is busy if any card is busy. `N/A` counts as zero for the number,
+    # but a process holding VRAM is proof that the card is in use: MIG and some
+    # APUs never report a utilization percentage, and treating that as idle
+    # unloaded llama.cpp in the middle of an inference.
     gpu["util_max"] = max(int(as_number(card.get("util"))) for card in cards)
+    gpu["busy"] = gpu["util_max"] > 0 or any(card.get("processes") for card in cards)
     gpu["power_limits"] = [card.get("power_limit") for card in cards]
     gpu["gpus"] = cards
     if probe is not None:
@@ -1204,9 +1212,10 @@ def card_is_busy():
     use, so the router's own idle answer stands.
     """
     try:
-        return gpu_status()["util_max"] > 0
+        gpu = gpu_status()
     except HTTPException:
         return False
+    return bool(gpu.get("busy", gpu.get("util_max", 0) > 0))
 
 
 def llama_models():
@@ -2083,7 +2092,7 @@ def observe_cards():
     # A saved limit the boot restore could not apply is retried here, off the
     # tick's thread, instead of being abandoned for the process lifetime.
     retry_power_limits(gpu)
-    if gpu["util_max"] > 0:
+    if gpu["busy"]:
         last_busy = time.time()
         # Written down at most once a minute: a container restart used to reset
         # the idle timer, so a panel that came back saw "idle since now".

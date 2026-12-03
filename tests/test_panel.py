@@ -67,6 +67,7 @@ class Reply:
 def card(**overrides):
     one = dict(CARD, **overrides)
     one["util_max"] = int(float(one["util"])) if one["util"] not in ("N/A", None) else 0
+    one["busy"] = one["util_max"] > 0 or bool(one.get("processes"))
     one["power_limits"] = [one["power_limit"]]
     one["gpus"] = []  # stub_gpu() fills the list; a self-reference is not JSON
     return one
@@ -77,6 +78,7 @@ def stub_gpu(panel, *cards):
     single = dict(cards[0])
     single["gpus"] = [dict(c) for c in cards]
     single["util_max"] = max(c["util_max"] for c in cards)
+    single["busy"] = any(c["busy"] for c in cards)
     single["power_limits"] = [c["power_limit"] for c in cards]
     panel.gpu_status = lambda: dict(single)
 
@@ -2982,3 +2984,33 @@ def test_jellyfin_forgets_its_accelerator_after_the_restart(monkeypatch, tmp_pat
 
     assert panel.jellyfin_set_accel("nvenc")["accel"] == "nvenc"
     assert "jellyfin_accel" not in panel.READ_CACHE
+
+
+def test_a_process_on_a_card_with_unknown_util_is_busy(panel):
+    # MIG and some APUs never report a utilization percentage; a process holding
+    # VRAM is the proof that the card is in use.
+    stub_probe(panel, gpu_lines=[nvidia_row(util="N/A")],
+               proc_lines=["GPU-1111-2222, 4242, python3, 1024"])
+
+    gpu = panel.gpu_status()
+
+    assert gpu["util_max"] == 0
+    assert gpu["busy"] is True
+    assert panel.card_is_busy() is True
+
+    stub_probe(panel, gpu_lines=[nvidia_row(util="N/A")])
+    assert panel.gpu_status()["busy"] is False
+
+
+def test_an_unknown_util_with_a_process_does_not_count_as_idle(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path)
+    stub_gpu(panel, card(util="N/A", processes=[{"pid": "1", "name": "python", "mem_mib": 10}]))
+    panel.llama_models = lambda: [{"id": "big", "status": "loaded"}]
+    panel.last_busy = time.time() - 7200
+    unloaded = []
+    monkeypatch.setattr(panel, "llama_unload_all", lambda: unloaded.append(1) or [])
+
+    panel.auto_tick()
+    panel.auto_tick()
+
+    assert unloaded == []

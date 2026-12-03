@@ -76,3 +76,16 @@ def test_the_correct_password_is_not_locked_out_by_earlier_typos(panel, monkeypa
 
     r = client.post("/api/login", json={"user": panel.PANEL_USER, "password": panel.PANEL_PASSWORD})
     assert r.status_code == 200
+
+
+def test_hsts_is_only_sent_over_https(panel):
+    client = TestClient(panel.app)
+    plain = client.get("/login")
+    assert "strict-transport-security" not in plain.headers
+
+    secure = client.get("/login", headers={"x-forwarded-proto": "https"})
+    assert secure.headers["strict-transport-security"].startswith("max-age=")
+    # The session cookie is Secure on the same condition.
+    login = client.post("/api/login", headers={"x-forwarded-proto": "https"},
+                        json={"user": panel.PANEL_USER, "password": panel.PANEL_PASSWORD})
+    assert "secure" in login.headers["set-cookie"].lower()
