@@ -37,3 +37,42 @@ def test_an_unknown_api_route_is_not_cached(panel):
     r = TestClient(panel.app).get("/api/nope")
     assert r.status_code == 404
     assert r.headers.get("cache-control") == "no-store"
+
+
+def test_an_oversized_api_body_is_refused_before_it_is_read(panel):
+    r = TestClient(panel.app).post(
+        "/api/login", content=b"x" * (panel.MAX_API_BODY + 1),
+        headers={"content-type": "application/json"})
+    assert r.status_code == 413
+    assert r.headers.get("x-content-type-options") == "nosniff"
+
+
+def test_the_page_markup_is_not_served_from_the_static_mount(panel):
+    client = TestClient(panel.app)
+    # The pages have their own routes, behind the login check.
+    assert client.get("/static/index.html").status_code == 404
+    assert client.get("/static/howto.html").status_code == 404
+    assert client.get("/static/panel.css").status_code == 200
+
+
+def test_a_cross_origin_logout_is_refused(panel, monkeypatch):
+    monkeypatch.setattr(panel, "LOGIN_DELAY", 0)
+    client = TestClient(panel.app)
+    assert client.post("/api/login", json={
+        "user": panel.PANEL_USER, "password": panel.PANEL_PASSWORD}).status_code == 200
+
+    assert client.post("/api/logout", headers={"origin": "http://evil.test"}).status_code == 403
+    assert client.post("/api/logout", headers={"sec-fetch-site": "cross-site"}).status_code == 403
+    assert client.post("/api/logout", headers={"origin": "http://testserver"}).status_code == 200
+
+
+def test_the_correct_password_is_not_locked_out_by_earlier_typos(panel, monkeypatch):
+    # Behind a shared proxy every browser has the same address: locking that
+    # address out also locked out the operator who then typed it right.
+    monkeypatch.setattr(panel, "LOGIN_DELAY", 0)
+    client = TestClient(panel.app)
+    for _ in range(6):
+        client.post("/api/login", json={"user": panel.PANEL_USER, "password": "nope"})
+
+    r = client.post("/api/login", json={"user": panel.PANEL_USER, "password": panel.PANEL_PASSWORD})
+    assert r.status_code == 200

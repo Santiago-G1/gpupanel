@@ -420,6 +420,11 @@ app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), nam
 # The page is a single document with its script inline, so the policy cannot
 # forbid inline script; what it does forbid is being framed (a click on "set
 # 350 W" inside someone else's page) and loading anything from elsewhere.
+# A panel request is a few hundred bytes of JSON; anything bigger is not a
+# dashboard write, and reading it into memory is the only cost an unauthenticated
+# caller can impose on the container.
+MAX_API_BODY = 64 * 1024
+
 SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'self'; base-uri 'none'; object-src 'none'; "
@@ -435,11 +440,25 @@ SECURITY_HEADERS = {
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
-    response = await call_next(request)
+    path = request.url.path
+    response = None
+    if path.startswith("/api/"):
+        length = request.headers.get("content-length")
+        if request.headers.get("transfer-encoding"):
+            response = JSONResponse({"detail": "chunked requests are not accepted"}, status_code=411)
+        elif length and length.isdigit() and int(length) > MAX_API_BODY:
+            response = JSONResponse({"detail": "request body too large"}, status_code=413)
+    elif path.startswith("/static/") and path.endswith(".html"):
+        # The pages have their own routes, behind the login check: the static
+        # mount is for CSS and the rest, and used to hand out the dashboard
+        # markup to anyone who asked for its path.
+        response = JSONResponse({"detail": "Not Found"}, status_code=404)
+    if response is None:
+        response = await call_next(request)
     for name, value in SECURITY_HEADERS.items():
         # setdefault: the pages bring their own Cache-Control and must keep it.
         response.headers.setdefault(name, value)
-    if request.url.path.startswith("/api/"):
+    if path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
 
@@ -711,16 +730,30 @@ def has_bearer(request: Request) -> bool:
     )
 
 
+def same_origin(request: Request) -> bool:
+    """Whether an unsafe request comes from this page's own origin.
+
+    `Origin` is what a browser sends on a cross-site POST; `Sec-Fetch-Site`
+    covers the ones that do not. A request with neither is a script, and a
+    script that already holds the session cookie is not a CSRF.
+    """
+    site = request.headers.get("sec-fetch-site")
+    if site and site not in ("same-origin", "none"):
+        return False
+    origin = request.headers.get("origin")
+    if origin:
+        return urlparse(origin).netloc == request.headers.get("host", "")
+    return True
+
+
 def require_auth(request: Request) -> str:
     if has_bearer(request):
         return "token"
     user = read_session(request)
     if user:
         # Cookie-authenticated writes must come from this same origin.
-        if request.method not in ("GET", "HEAD", "OPTIONS"):
-            origin = request.headers.get("origin")
-            if origin and urlparse(origin).netloc != request.headers.get("host", ""):
-                raise HTTPException(403, "cross-origin request rejected")
+        if request.method not in ("GET", "HEAD", "OPTIONS") and not same_origin(request):
+            raise HTTPException(403, "cross-origin request rejected")
         return user
     raise HTTPException(401, "unauthorized")
 
@@ -2269,13 +2302,16 @@ def login_failed(where):
 def login(request: Request, body: dict):
     """The login decision, without the delay: the endpoint awaits it."""
     where = client_key(request)
-    if login_throttled(where):
-        raise HTTPException(429, "too many failed logins, try again later",
-                            headers={"Retry-After": str(LOGIN_WINDOW)})
     user = str(body.get("user") or "").strip()
     password = str(body.get("password") or "")
     ok = bool(PANEL_PASSWORD) and same_text(user, PANEL_USER) and same_text(password, PANEL_PASSWORD)
     if not ok:
+        # The limit is checked after the password: behind a shared proxy every
+        # browser has one address, and five typos used to lock out the correct
+        # password too. A throttled caller still cannot guess faster.
+        if login_throttled(where):
+            raise HTTPException(429, "too many failed logins, try again later",
+                                headers={"Retry-After": str(LOGIN_WINDOW)})
         login_failed(where)
         raise HTTPException(401, "wrong user or password")
     with LOGIN_LOCK:
@@ -2308,6 +2344,10 @@ async def login_endpoint(request: Request, body: dict = Body(...)):
 
 @app.post("/api/logout")
 def logout(request: Request):
+    # A cross-site logout is not a data loss, but it is a cookie-authenticated
+    # write: the same rule as every other one.
+    if not has_bearer(request) and request.method == "POST" and not same_origin(request):
+        raise HTTPException(403, "cross-origin request rejected")
     payload = session_payload(request)
     if payload.get("n"):
         # Sessions are stateless, so logout has to remember the nonce. Under the
