@@ -2922,3 +2922,63 @@ def test_comfy_release_is_inert_without_an_api(panel):
     # No API means the queue is unknown; stopping would kill a prompt.
     assert panel.COMFY_API is False
     assert panel.comfy_release("idle") is False
+
+
+# --- mode change vs tick ----------------------------------------------------
+def test_set_mode_holds_the_lock_the_tick_respects(panel, monkeypatch):
+    seen = []
+    monkeypatch.setattr(panel, "_set_mode",
+                        lambda mode: seen.append(panel.MODE_LOCK.locked()) or {})
+    panel.set_mode("llm", "t")
+    assert seen == [True]
+
+
+def test_a_tick_leaves_the_consumers_alone_while_a_mode_change_runs(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, IMMICH_HOST="root@immich.test", COMFY_CONTAINER="comfyui")
+    stub_gpu(panel, card(util="90"))
+    panel.llama_models = lambda: [{"id": "big", "status": "loaded"}]
+    calls = []
+    panel.immich_ml = lambda action: calls.append(action) or {"ok": True}
+    panel.comfy_release = lambda why=None: calls.append("comfy") or True
+
+    panel.MODE_LOCK.acquire()  # what set_mode does for the whole transition
+    try:
+        panel.auto_tick()
+        # The inventory is an observation and still happens; the consumers wait.
+        assert panel.state["gpus_known"]
+        assert calls == []
+        assert panel.state["last_action"] is None
+    finally:
+        panel.MODE_LOCK.release()
+
+    panel.auto_tick()
+    assert "stop" in calls
+
+
+def test_the_reading_is_forgotten_after_the_action_not_only_before(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, IMMICH_HOST="root@immich.test")
+    panel.READ_CACHE["immich_ml"] = (time.monotonic(), "running")
+
+    def fake_ssh(host, command, timeout=30):
+        # A poll that ran during the SSH re-cached the state being replaced.
+        panel.READ_CACHE["immich_ml"] = (time.monotonic(), "running")
+        return Proc()
+
+    panel.ssh = fake_ssh
+
+    assert panel.immich_ml("stop")["ok"] is True
+    assert "immich_ml" not in panel.READ_CACHE
+
+
+def test_jellyfin_forgets_its_accelerator_after_the_restart(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, JELLYFIN_HOST="root@jf.test",
+                 JELLYFIN_XML="/etc/jellyfin/encoding.xml")
+
+    def fake_script(host, script, timeout=60):
+        panel.READ_CACHE["jellyfin_accel"] = (time.monotonic(), "vaapi")
+        return Proc()
+
+    panel.ssh_script = fake_script
+
+    assert panel.jellyfin_set_accel("nvenc")["accel"] == "nvenc"
+    assert "jellyfin_accel" not in panel.READ_CACHE

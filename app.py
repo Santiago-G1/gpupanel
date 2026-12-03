@@ -345,6 +345,9 @@ STATE_SAVE_FAILURES = 0
 # racing leave the saved value decided by whichever command finished last, not
 # by the one the operator asked for.
 POWER_LOCK = threading.Lock()
+# One consumer transition at a time: `/api/mode` and the auto tick both move
+# the same containers, and the tick skips its actions while a mode change runs.
+MODE_LOCK = threading.Lock()
 # One restore (or retry) at a time: the boot thread and a later tick must not
 # both drive the same card, and the flag is what stops a retry per tick.
 POWER_RESTORE = {"running": False}
@@ -1581,12 +1584,17 @@ def immich_ml(action):
     if not IMMICH:
         return {"action": action, "skipped": "Immich is not configured"}
     forget_reading("immich_ml", "immich_ffmpeg")
-    # Ninety seconds, like ComfyUI: `docker stop` waits out the container's own
-    # grace period, and the default thirty gave up in the middle of it.
-    p = ssh(IMMICH_HOST, f"docker {action} {IMMICH_ML_CONTAINER}", timeout=90)
-    if p.returncode != 0:
-        raise ssh_failure(p, f"Immich ML did not {action}")
-    return {"action": action, "ok": True}
+    try:
+        # Ninety seconds, like ComfyUI: `docker stop` waits out the container's
+        # own grace period, and the default thirty gave up in the middle of it.
+        p = ssh(IMMICH_HOST, f"docker {action} {IMMICH_ML_CONTAINER}", timeout=90)
+        if p.returncode != 0:
+            raise ssh_failure(p, f"Immich ML did not {action}")
+        return {"action": action, "ok": True}
+    finally:
+        # Also after: the SSH takes seconds, and a poll that ran meanwhile
+        # could re-cache the state this action just changed.
+        forget_reading("immich_ml", "immich_ffmpeg")
 
 
 def immich_ml_queue_active():
@@ -1664,10 +1672,15 @@ def jellyfin_set_accel(accel):
         # The EXIT trap starts it best-effort; this one decides the answer.
         f"docker start {JELLYFIN_CONTAINER} >/dev/null\n"
     )
-    p = ssh_script(JELLYFIN_HOST, script)
-    if p.returncode != 0:
-        raise ssh_failure(p, "could not change Jellyfin's accelerator")
-    return {"accel": accel}
+    try:
+        p = ssh_script(JELLYFIN_HOST, script)
+        if p.returncode != 0:
+            raise ssh_failure(p, "could not change Jellyfin's accelerator")
+        return {"accel": accel}
+    finally:
+        # A poll during the restart could cache the accelerator that is being
+        # replaced; the answer has to be read after the action, not before.
+        forget_reading("jellyfin_accel")
 
 
 def jellyfin_ensure_accel(accel):
@@ -2055,8 +2068,14 @@ def inventory_view(gpus, probe=None):
 
 
 # --- auto switch ---
-def auto_tick():
-    global last_busy, llm_blocked, last_llm_try, idle_hits
+def observe_cards():
+    """Read the cards and keep what does not depend on a mode change.
+
+    The inventory, the idle clock and a pending power limit are observations:
+    they must keep happening while `/api/mode` is running, because the tick's
+    claim on the consumers is exactly what the lock is for.
+    """
+    global last_busy
     gpu = gpu_status()
     # Before the switch logic and whatever it decides: the inventory has to be
     # kept even when the auto mode is off.
@@ -2064,14 +2083,37 @@ def auto_tick():
     # A saved limit the boot restore could not apply is retried here, off the
     # tick's thread, instead of being abandoned for the process lifetime.
     retry_power_limits(gpu)
-    util = gpu["util_max"]
-    if util > 0:
+    if gpu["util_max"] > 0:
         last_busy = time.time()
         # Written down at most once a minute: a container restart used to reset
         # the idle timer, so a panel that came back saw "idle since now".
         if last_busy - float(state.get("last_busy") or 0) > 60:
             state["last_busy"] = last_busy
             save_state()
+    return gpu
+
+
+def auto_tick():
+    """One tick, holding the same lock as a mode change.
+
+    `/api/mode` runs the same multi-minute SSH transitions. A tick that read
+    the cards before the operator clicked could stop what they had just
+    brought back, or bring back what they had just stopped. When a mode change
+    is in flight the tick keeps observing the cards and leaves the consumers
+    alone; the next tick, twenty seconds later, sees the final state.
+    """
+    if not MODE_LOCK.acquire(blocking=False):
+        observe_cards()
+        return
+    try:
+        _auto_tick()
+    finally:
+        MODE_LOCK.release()
+
+
+def _auto_tick():
+    global last_busy, llm_blocked, last_llm_try, idle_hits
+    observe_cards()
     if not state["enabled"]:
         return
     idle = time.time() - last_busy
@@ -2681,6 +2723,17 @@ def failed_note(result):
 
 @app.post("/api/mode/{mode}")
 def set_mode(mode: str, _: str = Depends(require_auth)):
+    """One mode change at a time, and never while the tick is deciding.
+
+    Both run the same multi-minute SSH transitions. Without the lock, a tick
+    that read the cards before the operator clicked could stop a consumer the
+    operator had just brought back (or bring one back that was just stopped).
+    """
+    with MODE_LOCK:
+        return _set_mode(mode)
+
+
+def _set_mode(mode):
     global llm_blocked
     # Validated before anything is stopped: an unknown mode used to stop ComfyUI
     # and then answer 400.
