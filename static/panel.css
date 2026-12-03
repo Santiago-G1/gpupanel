@@ -10,8 +10,15 @@
   header .dot { width:9px; height:9px; border-radius:50%; background:var(--ok); }
   header .dot.busy { background:var(--warn); animation:pulse .8s ease-in-out infinite alternate; }
   header .dot.err { background:var(--bad); }
-  /* A failed poll must not read as fresh: the readings stay, dimmed. */
-  body.stale #gpu-cards, body.stale #procs, body.stale #llama-list { opacity:.45; }
+  /* A failed poll must not read as fresh: the readings stay, dimmed. The alert
+     that explains the failure keeps its contrast, and the controls that act on
+     those readings dim with them instead of looking live. */
+  body.stale #gpu-cards, body.stale #procs, body.stale #llama-list,
+  body.stale #pl-now, body.stale #pl-range, body.stale #mode-now,
+  body.stale #auto-toggle, body.stale #idle-s, body.stale #last-action,
+  body.stale #llama-pill, body.stale #ml-pill, body.stale #jf-accel,
+  body.stale #comfy-pill, body.stale #comfy-queue, body.stale #comfy-vram,
+  body.stale #comfy-torch { opacity:.45; }
   @keyframes pulse { from { opacity:.35; } to { opacity:1; } }
   header .sub { color:var(--mut); margin-left:auto; font-variant-numeric:tabular-nums; }
   main { padding:18px 22px 40px; }
@@ -26,7 +33,8 @@
   .two { display:grid; gap:12px; grid-template-columns:1fr 1fr; }
   @media (max-width:760px){ .two { grid-template-columns:1fr; } }
   table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
-  th,td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); font-size:13px; }
+  th,td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); font-size:13px;
+           overflow-wrap:anywhere; }
   th { color:var(--mut); font-weight:600; font-size:12px; }
   button { background:#21262d; color:var(--fg); border:1px solid var(--line);
            border-radius:7px; padding:7px 12px; cursor:pointer; font-size:13px;

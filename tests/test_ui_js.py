@@ -235,3 +235,51 @@ def test_a_card_that_reports_no_utilization_is_not_idle(tmp_path):
     return [unknown.includes('util unknown'), unknown.includes('>idle<'), box.innerHTML.includes('>idle<')];
     """
     assert run(tmp_path, body) == [True, False, True]
+
+
+def test_a_superseded_poll_does_not_paint_its_failure_over_a_newer_answer(tmp_path):
+    body = """
+    let pending = [];
+    fetch = () => new Promise((resolve, reject) => pending.push({resolve, reject}));
+    const ok = {gpu: {}, gpus: [], auto: {}, inventory: {}, configured: {},
+      immich_ml: 'unconfigured', jellyfin_accel: 'unconfigured',
+      comfyui: {state: 'unconfigured'}, llama: [], llama_counts: {}, marker: 'new'};
+    const response = () => ({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(ok)});
+    const stale = [];
+    document.body.classList.add = (...a) => stale.push(a.join(','));
+    document.body.classList.remove = () => {};
+    const first = fetchAndPaint();
+    const second = fetchAndPaint();
+    pending[1].resolve(response());
+    await second;
+    // The older request times out after the newer one already answered.
+    pending[0].reject(new Error('timed out'));
+    await first;
+    return stale;
+    """
+    # No stale marker for an answer that lost the race: it is not the account
+    # of the panel's last read any more.
+    assert run(tmp_path, body) == []
+
+
+def test_a_request_carries_a_deadline(tmp_path):
+    body = """
+    globalThis.AbortSignal = {timeout: (ms) => ({timeout: ms})};
+    let seen = null;
+    fetch = (path, opts) => { seen = opts.signal; return Promise.resolve({ok: true, status: 200,
+      headers: {get: () => 'application/json'}, json: () => Promise.resolve({})}); };
+    await api('/api/status');
+    return seen.timeout;
+    """
+    assert run(tmp_path, body) == 45000
+
+
+def test_a_router_that_did_not_answer_is_unknown_not_idle(tmp_path):
+    body = """
+    const s = {llama: {error: 'the router did not answer'},
+      llama_counts: {error: 'the router did not answer'}, configured: {},
+      comfyui: {state: 'unconfigured'}};
+    return [llamaCounts(s).unknown, deriveMode(s)];
+    """
+    assert run(tmp_path, body) == [True, "mixed"]

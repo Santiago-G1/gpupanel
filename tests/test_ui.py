@@ -98,3 +98,18 @@ def test_the_login_page_only_sends_you_back_to_this_origin():
     html = (STATIC / "login.html").read_text()
     assert "new URL(next, location.origin)" in html
     assert "url.origin === location.origin" in html
+
+
+def test_a_failed_poll_dims_the_controls_that_act_on_old_readings():
+    css = (STATIC / "panel.css").read_text()
+    stale = " ".join(re.findall(r"body\.stale[^{]*\{[^}]*\}", css))
+    for anchor in ("#pl-now", "#pl-range", "#mode-now", "#auto-toggle",
+                   "#idle-s", "#last-action", "#comfy-pill"):
+        assert anchor in stale, f"body.stale does not dim {anchor}"
+
+
+def test_the_live_clock_is_not_announced_by_screen_readers():
+    # `#updated` is rewritten every five seconds; `aria-live` made a screen
+    # reader queue a clock announcement forever.
+    html = (STATIC / "index.html").read_text()
+    assert 'id="updated" aria-live' not in html

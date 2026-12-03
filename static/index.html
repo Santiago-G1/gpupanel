@@ -11,7 +11,7 @@
   <span class="dot" id="dot"></span>
   <h1 id="host">GPU Control</h1>
   <span class="sub" id="gpu-name">loading…</span>
-  <span class="sub" id="updated" aria-live="polite"></span>
+  <span class="sub" id="updated"></span>
   <button id="logout" title="End this browser's session">Sign out</button>
 </header>
 <div class="shell">
@@ -167,7 +167,7 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-let toastTimer, last = null, inflight = 0, autoState = {};
+let toastTimer, last = null, inflight = 0, actionInflight = 0, autoState = {};
 
 // Show the host being visited; the repo keeps a placeholder name.
 $('host').textContent = location.hostname + ' · GPU Control';
@@ -229,7 +229,12 @@ function setBusy(btn, on) {
     btn.disabled = true;
   } else {
     btn.disabled = btn.dataset.prevDisabled === '1';
-    if (btn.dataset.hadFocus === '1') { btn.focus(); btn.dataset.hadFocus = '0'; }
+    // Only take the focus back when the operator did not move it meanwhile: an
+    // action can take 90 s, and stealing the caret from a field is worse than
+    // leaving the button unfocused.
+    if (btn.dataset.hadFocus === '1'
+        && (!document.activeElement || document.activeElement === document.body)) btn.focus();
+    btn.dataset.hadFocus = '0';
   }
 }
 
@@ -249,8 +254,22 @@ async function errText(r) {
   try { return JSON.parse(raw).detail || raw; } catch (e) { return raw; }
 }
 
+// A fetch with no deadline can hang on a dead host. The poll loop only
+// reschedules from `refresh()`'s finally, so one hung request ended polling for
+// good, with no stale marker and no error anywhere.
+function deadline(ms) {
+  if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) return AbortSignal.timeout(ms);
+  // Older browsers and the test VM: no deadline is better than a crash here.
+  if (typeof AbortController === 'undefined') return undefined;
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), ms);
+  return controller.signal;
+}
+
 async function api(path, opts) {
-  const r = await fetch(path, Object.assign({credentials: 'same-origin', headers: {'Content-Type': 'application/json'}}, opts));
+  const r = await fetch(path, Object.assign(
+    {credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, signal: deadline(45000)},
+    opts));
   if (r.status === 401) {
     location.href = '/login?next=' + encodeURIComponent(location.pathname);
     throw new Error('session expired');
@@ -275,6 +294,7 @@ function partialErrors(out) {
 async function act(btn, path, body, opts = {}) {
   const group = opts.group;
   startRequest();
+  actionInflight++;
   setBusy(btn, true);
   if (group) setGroupDisabled(group, true);
   toast(opts.pending || 'Applying…', 'busy', true);
@@ -294,6 +314,7 @@ async function act(btn, path, body, opts = {}) {
   } finally {
     setBusy(btn, false);
     if (group) setGroupDisabled(group, false);
+    actionInflight = Math.max(0, actionInflight - 1);
     endRequest();
     await refresh(true);
     if (ok) toast(opts.done || 'Done');
@@ -319,7 +340,10 @@ function llamaCounts(s) {
   const list = Array.isArray(s.llama) ? s.llama : [];
   const loading = (m) => String(m.status || '').toLowerCase().startsWith('load') && m.status !== 'loaded';
   const c = s.llama_counts;
-  if (!c || c.error || typeof c.loaded !== 'number') {
+  // A router that answered with an error did not say "no model": zero loaded
+  // there is unknown, and painting it as idle hid a router that is down.
+  if (c && c.error) return {total: 0, loaded: 0, loading: 0, unknown: true};
+  if (!c || typeof c.loaded !== 'number') {
     return {total: list.length, loaded: list.filter(m => m.status === 'loaded').length,
       loading: list.filter(loading).length};
   }
@@ -372,6 +396,9 @@ function renderJellyfinAccel(s) {
 function deriveMode(s) {
   // ComfyUI keeps the card while it is up, so it wins over every other reading.
   if (str(s.comfyui && s.comfyui.state) === 'running') return 'image';
+  // A router that did not answer is unknown, not idle: `loaded` is false only
+  // because nobody could ask, and "idle" is a claim about the card.
+  if (s.llama && s.llama.error) return 'mixed';
   const cfg = s.configured || {};
   const ml = str(s.immich_ml);
   const jf = str(s.jellyfin_accel);
@@ -641,6 +668,9 @@ async function fetchAndPaint() {
   try { s = await api('/api/status'); }
   catch (e) {
     if (String(e.message).includes('session')) return;
+    // A superseded poll must not paint its failure over a newer answer: the
+    // old request can time out 30 s after the new one already succeeded.
+    if (seq !== paintSeq) return;
     // A card host that does not answer is not a card set of zero: it is a host
     // problem, and the panel says which one.
     $('gpu-name').textContent = 'card host unreachable';
@@ -770,8 +800,8 @@ async function fetchAndPaint() {
   const parts = [];
   if (counts.loaded) parts.push(counts.loaded + ' loaded');
   if (counts.loading) parts.push(counts.loading + ' loading');
-  lp.textContent = parts.length ? parts.join(' · ') : 'no model';
-  lp.className = 'pill ' + (parts.length ? 'ok' : 'off');
+  lp.textContent = counts.unknown ? 'state unknown' : (parts.length ? parts.join(' · ') : 'no model');
+  lp.className = 'pill ' + (counts.unknown ? '' : (parts.length ? 'ok' : 'off'));
   // A folder the panel could not read is a line of its own, above the router's
   // list: the error costs the listing, never the marks the router can still give.
   const disk = s.disk_models;
@@ -817,7 +847,9 @@ async function fetchAndPaint() {
   open.dataset.url = comfy.url || '';
 
   // The real state wins once the action finishes, so a failure falls back.
-  if (!inflight) paintState(s);
+  // A log tail in flight must not hold the mode/auto/power controls back: only
+  // an action of its own can make its answer stale.
+  if (!actionInflight) paintState(s);
 }
 
 /* ----------------------------------------------------------------- actions */
