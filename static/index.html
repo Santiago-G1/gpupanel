@@ -370,7 +370,9 @@ function sizeLabel(bytes) {
   if (bytes === null || bytes === undefined || bytes === '') return 'size unknown';
   const n = Number(bytes);
   if (!Number.isFinite(n) || n < 0) return 'size unknown';
-  return n < 1073741824 ? `${(n / 1048576).toFixed(0)} MB` : `${(n / 1073741824).toFixed(1)} GB`;
+  // Decimal units: model cards and `ls -h` use GB, and a 20.5 GB file must not
+  // read as 19.1.
+  return n < 1e9 ? `${(n / 1e6).toFixed(0)} MB` : `${(n / 1e9).toFixed(1)} GB`;
 }
 
 // One list for both sources. The router can serve a preset whose file lives
@@ -400,7 +402,7 @@ function modelRowHtml(m) {
   const mark = m.loaded ? '●' : (m.served ? '○' : '·');
   const bits = [m.inFolder ? sizeLabel(m.size) : 'served, not in the models folder'];
   if (m.engram) bits.push(`+${sizeLabel(m.engram_size)} engram`);
-  if (m.vision) bits.push(`+${sizeLabel(m.mmproj_size)} vision`);
+  if (m.vision) bits.push(m.mmproj_size ? `+${sizeLabel(m.mmproj_size)} vision` : '+vision');
   if (m.parts && !m.parts.complete) bits.push(`part ${m.parts.have.join('+')}/${m.parts.of} only`);
   return `<div class="mono" style="font-size:12px">${mark} ${esc(m.id)} · ${bits.join(' · ')}</div>`;
 }

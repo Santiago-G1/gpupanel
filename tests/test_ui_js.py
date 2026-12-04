@@ -344,8 +344,8 @@ def test_the_folder_and_the_router_are_one_list(tmp_path):
     s.disk_models = [
       {id: 'Swift-1.5-Qwen3.8-27B-Uncensored-Q4_1-BF16', size: 17440167616, mtime: 1,
        served: false, loaded: false},
-      {id: 'Qwen4-35B-A3B-UD-IQ4_XS', size: 22011707392, mtime: 2, served: true, loaded: true,
-       engram: true, engram_size: 12348030976, vision: true, mmproj_size: 931145888,
+      {id: 'Qwen4-35B-A3B-UD-IQ4_XS', size: 20516282464, mtime: 2, served: true, loaded: true,
+       engram: true, engram_size: 11520258240, vision: true, mmproj_size: 899283200,
        parts: {have: [1], of: 2, complete: true}},
     ];
     s.disk_counts = {total: 2, hidden: 0, served: 2, partial: false};
@@ -364,7 +364,7 @@ def test_the_folder_and_the_router_are_one_list(tmp_path):
     assert shown.count("Qwen4-35B-A3B-UD-IQ4_XS") == 1
     assert "● Qwen4-35B-A3B-UD-IQ4_XS" in shown
     assert "20.5 GB" in shown
-    assert "+11.5 GB engram" in shown and "+888 MB vision" in shown
+    assert "+11.5 GB engram" in shown and "+899 MB vision" in shown
     # Swift is on disk and the router knows it, but it is not loaded: one row.
     assert shown.count("Swift-1.5-Qwen3.8-27B-Uncensored-Q4_1-BF16") == 1
     assert "○ Swift-1.5-Qwen3.8-27B-Uncensored-Q4_1-BF16" in shown
