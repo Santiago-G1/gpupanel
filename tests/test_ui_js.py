@@ -323,3 +323,120 @@ def test_the_recent_actions_are_shown_newest_first(tmp_path):
     shown = run(tmp_path, body)
     assert shown.index("newer") < shown.index("older")
     assert "2026-12-03 07:00:00" in shown
+
+
+BASE_STATUS = """
+  const s = {
+    gpu: {}, gpus: [], auto: {}, inventory: {}, configured: {llama_models_dir: true},
+    immich_ml: 'unconfigured', jellyfin_accel: 'unconfigured',
+    comfyui: {state: 'unconfigured'},
+    llama: [], llama_counts: {}, disk_models: [], disk_counts: {},
+    models_dir: '/mnt/data/models',
+  };
+"""
+
+
+def test_the_folder_and_the_router_are_one_list(tmp_path):
+    body = BASE_STATUS + """
+    s.llama = [{id: 'Qwen4-35B-A3B-UD-IQ4_XS', status: 'loaded'},
+               {id: 'Swift-1.5-Qwen3.8-27B-Uncensored-Q4_1-BF16', status: 'unloaded'}];
+    s.llama_counts = {total: 2, loaded: 1, loading: 0};
+    s.disk_models = [
+      {id: 'Swift-1.5-Qwen3.8-27B-Uncensored-Q4_1-BF16', size: 17440167616, mtime: 1,
+       served: false, loaded: false},
+      {id: 'Qwen4-35B-A3B-UD-IQ4_XS', size: 22011707392, mtime: 2, served: true, loaded: true,
+       engram: true, engram_size: 12348030976, vision: true, mmproj_size: 931145888,
+       parts: {have: [1], of: 2, complete: true}},
+    ];
+    s.disk_counts = {total: 2, hidden: 0, served: 2, partial: false};
+    s.models_dir = '/mnt/data/models,/var/lib/llama/models/qwen4';
+    const box = {innerHTML: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'llama-list' ? box : original(id));
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.innerHTML;
+    """
+    shown = run(tmp_path, body)
+
+    # A model in both sources is one row, marked with the router's state.
+    assert shown.count("Qwen4-35B-A3B-UD-IQ4_XS") == 1
+    assert "● Qwen4-35B-A3B-UD-IQ4_XS" in shown
+    assert "20.5 GB" in shown
+    assert "+11.5 GB engram" in shown and "+888 MB vision" in shown
+    # Swift is on disk and the router knows it, but it is not loaded: one row.
+    assert shown.count("Swift-1.5-Qwen3.8-27B-Uncensored-Q4_1-BF16") == 1
+    assert "○ Swift-1.5-Qwen3.8-27B-Uncensored-Q4_1-BF16" in shown
+
+
+def test_a_preset_outside_the_folder_is_still_a_row(tmp_path):
+    body = BASE_STATUS + """
+    s.llama = [{id: 'Other-Model', status: 'unloaded'}];
+    s.llama_counts = {total: 1, loaded: 0, loading: 0};
+    const box = {innerHTML: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'llama-list' ? box : original(id));
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.innerHTML;
+    """
+    shown = run(tmp_path, body)
+
+    assert "Other-Model" in shown
+    assert "served, not in the models folder" in shown
+    assert "○ Other-Model" in shown
+
+
+def test_a_loading_model_is_marked_the_same_in_both_sources(tmp_path):
+    body = BASE_STATUS + """
+    s.llama = [{id: 'big', status: 'loading'}];
+    s.disk_models = [{id: 'big', size: 10, mtime: 1}];
+    const box = {innerHTML: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'llama-list' ? box : original(id));
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.innerHTML;
+    """
+    shown = run(tmp_path, body)
+
+    assert "● big" in shown
+
+
+def test_the_list_says_what_it_could_not_name_or_show(tmp_path):
+    body = BASE_STATUS + """
+    s.llama = [{id: 'qwen', status: 'loaded'}];
+    s.llama_counts = {total: 2, loaded: 1, loading: 0, hidden: 1};
+    s.disk_models = [{id: 'qwen', size: null, mtime: 1}];
+    s.disk_counts = {total: 2, hidden: 1, served: 1, partial: false};
+    const box = {innerHTML: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'llama-list' ? box : original(id));
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.innerHTML;
+    """
+    shown = run(tmp_path, body)
+
+    assert "size unknown" in shown
+    assert "1 hidden by LLAMA_PUBLIC_MODELS" in shown
+
+
+def test_an_empty_folder_says_so_instead_of_no_response(tmp_path):
+    body = BASE_STATUS + """
+    const box = {innerHTML: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'llama-list' ? box : original(id));
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.innerHTML;
+    """
+    shown = run(tmp_path, body)
+
+    assert "models folder: empty" in shown
+    assert "no response" not in shown

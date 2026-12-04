@@ -357,16 +357,68 @@ function llamaCounts(s) {
 // A loading model already holds the VRAM: the card is in use either way.
 const llamaBusy = (s) => { const c = llamaCounts(s); return c.loaded + (c.loading || 0); };
 
-// One row per file in the models folder: loaded, served, or just there.
-function diskRows(models) {
-  const rows = models.map(m => {
-    const mark = m.loaded ? '●' : (m.served ? '○' : '·');
-    // A file name is text, and a size that is not a number is zero, not NaN GB.
-    const gb = (Number(m.size) || 0) / 1073741824;
-    return `<div class="mono" style="font-size:12px">${mark} ${esc(m.id)} · ${gb.toFixed(1)} GB</div>`;
-  }).join('');
-  const served = models.filter(m => m.served).length;
-  return rows + `<div class="k" style="font-size:12px">${models.length} on disk · ${served} served</div>`;
+// The same normalisation the panel does: no directory, no `.gguf`, no shard
+// suffix, no case. The folder lists the first shard, the router lists the
+// preset name, and both must be one row.
+function modelKey(name) {
+  return String(name || '').split('/').pop()
+    .replace(/\.gguf$/i, '').replace(/-\d{5}-of-\d{5}$/, '').toLowerCase();
+}
+
+// A size that is not a number is "unknown", not 0.0 GB.
+function sizeLabel(bytes) {
+  if (bytes === null || bytes === undefined || bytes === '') return 'size unknown';
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return 'size unknown';
+  return n < 1073741824 ? `${(n / 1048576).toFixed(0)} MB` : `${(n / 1073741824).toFixed(1)} GB`;
+}
+
+// One list for both sources. The router can serve a preset whose file lives
+// outside the scanned folder, and that row must not disappear just because
+// the folder answered.
+function modelRows(disk, llama) {
+  const rows = new Map();
+  disk.forEach((m) => rows.set(modelKey(m.id), {...m, inFolder: true}));
+  llama.forEach((m) => {
+    const key = modelKey(m.id);
+    const status = String(m.status || '');
+    const row = rows.get(key);
+    if (row) {
+      row.status = status;
+      row.served = true;
+      row.loaded = status.startsWith('load');
+    } else {
+      // Served from outside the folder: a location fact, not a fault.
+      rows.set(key, {id: m.id, status, served: true, loaded: status.startsWith('load'),
+                     inFolder: false});
+    }
+  });
+  return [...rows.values()];
+}
+
+function modelRowHtml(m) {
+  const mark = m.loaded ? '●' : (m.served ? '○' : '·');
+  const bits = [m.inFolder ? sizeLabel(m.size) : 'served, not in the models folder'];
+  if (m.engram) bits.push(`+${sizeLabel(m.engram_size)} engram`);
+  if (m.vision) bits.push(`+${sizeLabel(m.mmproj_size)} vision`);
+  if (m.parts && !m.parts.complete) bits.push(`part ${m.parts.have.join('+')}/${m.parts.of} only`);
+  return `<div class="mono" style="font-size:12px">${mark} ${esc(m.id)} · ${bits.join(' · ')}</div>`;
+}
+
+function modelListHtml(disk, llama, counts, configured, dir) {
+  const rows = modelRows(disk, llama);
+  if (!rows.length) {
+    if (configured) return '<span class="k">models folder: empty</span>';
+    return '<span class="k">models folder: not configured</span>';
+  }
+  const hidden = Math.max(Number(counts && counts.hidden) || 0, Number(counts && counts.hiddenRouter) || 0);
+  const onDisk = rows.filter((m) => m.inFolder).length;
+  const served = rows.filter((m) => m.served).length;
+  return rows.map(modelRowHtml).join('')
+    + `<div class="k" style="font-size:12px">${onDisk} on disk · ${served} served`
+    + `${hidden ? ` · ${hidden} hidden by LLAMA_PUBLIC_MODELS` : ''}`
+    + `${counts && counts.partial ? ' · partial listing' : ''}`
+    + `${dir ? ` · ${esc(dir)}` : ''}</div>`;
 }
 
 // One button per accelerator this Jellyfin build accepts, marked with the one
@@ -815,21 +867,22 @@ async function fetchAndPaint() {
   if (counts.loading) parts.push(counts.loading + ' loading');
   lp.textContent = counts.unknown ? 'state unknown' : (parts.length ? parts.join(' · ') : 'no model');
   lp.className = 'pill ' + (counts.unknown ? '' : (parts.length ? 'ok' : 'off'));
-  // A folder the panel could not read is a line of its own, above the router's
-  // list: the error costs the listing, never the marks the router can still give.
+  // A folder the panel could not read is a line of its own, above the list:
+  // the error costs the listing, never the marks the router can still give.
   const disk = s.disk_models;
+  const diskList = Array.isArray(disk) ? disk : [];
   const diskError = disk && !Array.isArray(disk) && disk.error
     ? `<span class="k">models folder: ${esc(disk.error)}</span>` : '';
-  const routerRows = llama.length
-    ? llama.map(m => `<div class="mono" style="font-size:12px">${m.status === 'loaded' ? '●' : '○'} ${esc(m.id)}</div>`).join('')
-    : '<span class="k">no response</span>';
-  // A router that answered with an error is not an idle one: the folder rows
-  // would otherwise hide it and the page would read "no model" over a router
-  // that is down (or whose key was refused).
+  // A router that answered with an error is not an idle one: the list would
+  // otherwise hide it and the page would read "no model" over a router that is
+  // down (or whose key was refused).
   const routerError = !Array.isArray(s.llama) && s.llama && s.llama.error
     ? `<span class="k">router: ${esc(s.llama.error)}</span>` : '';
-  $('llama-list').innerHTML = routerError
-    + (Array.isArray(disk) && disk.length ? diskRows(disk) : diskError + routerRows);
+  const modelCounts = {...(s.disk_counts || {}),
+                       hiddenRouter: (s.llama_counts || {}).hidden || 0};
+  $('llama-list').innerHTML = routerError + diskError
+    + modelListHtml(diskList, llama, modelCounts,
+                    !!(s.configured && s.configured.llama_models_dir), s.models_dir);
 
   const ml = typeof s.immich_ml === 'string' ? s.immich_ml : (s.immich_ml?.error ? 'error' : '—');
   const mp = $('ml-pill');

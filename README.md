@@ -351,17 +351,34 @@ router is still loading: they already hold the VRAM, so the dashboard treats
 them as in use. A consumer that is not configured answers
 `"unconfigured"` instead of an object, so a client can tell it apart from a
 consumer that is down. `disk_models` is `[]` until `LLAMA_MODELS_DIR` is set,
-and `{"error": …}` when the folder cannot be read. The folder and ComfyUI's
+and `{"error": …}` when the folder cannot be read. `disk_counts` carries
+`total`, `hidden`, `served` and `partial`: a model the display filter
+(`LLAMA_PUBLIC_MODELS`) hides is still detected and counted, and `partial`
+means `find` printed rows and then failed (a permission or a timeout), so the
+list is what it could read. `models_dir` repeats the configured roots. The folder and ComfyUI's
 state are read by the background tick, not by the request: a poll never pays
 their second of `pct exec`, and a failure is remembered for 30 s. `served`
 and `loaded` are `false` for every row while the router does not answer.
 
-Each `disk_models` row is a `*.gguf` file one level inside the folder. `size` is
-the size of the file the name points at, not of the link: the listing is made
-with `find -L`, so a model that is a symlink into the pool reports the pool's
-size. `mmproj-*` projectors are left out, because the router does not publish
-them as models. The dashboard marks a row `●` loaded (which includes
-`loading`), `○` served but not loaded, and `·` on disk and not served.
+`LLAMA_MODELS_DIR` may name more than one folder (comma-separated): they are
+scanned by one `find -L`, two levels deep, so a model installed in its own tree
+is still found. The same file reached through two roots is listed once, by
+`dev:ino`, and the entry whose name carries the shard wins: a top-level
+convenience symlink does not cost the row its `parts`.
+
+Each `disk_models` row is a model, not a file: a quant folder's
+`...-00001-of-00002.gguf` names it, a later shard (or an `engram-*.gguf`) is
+the n-gram table llama.cpp takes with `--ple` and is reported as
+`engram_size`, and an `mmproj-*` is the vision projector (`vision`,
+`mmproj_size`; with more than one projector in the folder only `vision`). `parts` says which shards are present and whether the quant is
+complete; the Unsloth Qwen4 quants are complete with shard 1 plus the engram.
+`size` is the weights only. `size` is the size of the file the name points at,
+not of the link (`find -L`), so a model that is a symlink into the pool
+reports the pool's size. `mmproj-*` never gets a row of its own, because the
+router does not publish one. The dashboard marks a row `●` loaded (which
+includes `loading`), `○` served but not loaded, and `·` on disk and not
+served; a row the router serves from outside the scanned folders says so
+instead of disappearing.
 
 ## Configuration
 
@@ -381,8 +398,8 @@ them as models. The dashboard marks a row `●` loaded (which includes
 | `AI_HOST` | `GPU_HOST` | Where llama.cpp and ComfyUI run. |
 | `AI_CTID` | empty | Proxmox VM/CT id: commands run through `pct exec` there. Empty = on the host itself. |
 | `LLAMA_LOG_UNIT` | `llama-server` | The systemd unit whose journal is shown. |
-| `LLAMA_PUBLIC_MODELS` | empty | Comma-separated substrings. Empty names every model the router serves. |
-| `LLAMA_MODELS_DIR` | empty | Path of the models folder as llama.cpp sees it (inside `AI_CTID` when there is one), read over SSH. Empty = the disk is never read. |
+| `LLAMA_PUBLIC_MODELS` | empty | Comma-separated substrings of the model ids the dashboard may name; it is a display filter. Empty names every model. What it hides is still detected and counted in `disk_counts.hidden` / `llama_counts.hidden`. |
+| `LLAMA_MODELS_DIR` | empty | One or more models folders (comma-separated) as llama.cpp sees them (inside `AI_CTID` when there is one), scanned over SSH two levels deep. Empty = the disk is never read. |
 | `GPU_EXPECTED` | `0` | Cards the host should have. `0` reports what the probe answers without calling anything missing. |
 | `GPU_EXPECTED_IDS` | empty | The exact set: comma-separated PCI addresses (`0000:02:00.0`) or UUIDs. Names the missing card when a count cannot. |
 | `GPU_EVIDENCE` | `1` | Collect the kernel lines (`NVRM`, `Xid`, `AER`) around a change. `0` disables the extra SSH. |

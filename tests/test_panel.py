@@ -1409,7 +1409,10 @@ def test_the_folder_lists_its_models(monkeypatch, tmp_path):
     assert len(seen) == 1
     command = seen[0][1]
     assert command.startswith("pct exec 126 -- find -L /mnt/models")
-    assert "-maxdepth 1 -type f -name '*.gguf'" in command
+    # Two levels: Unsloth keeps each quant in its own folder, and .cache is
+    # pruned so a download cache never reaches the listing.
+    assert "-maxdepth 2" in command and "-name .cache" in command
+    assert "-type f -name '*.gguf'" in command
 
 
 def test_a_missing_folder_is_an_error_in_the_answer(monkeypatch, tmp_path):
@@ -1452,11 +1455,15 @@ def test_the_folder_and_the_router_are_crossed(panel):
     assert [(m["served"], m["loaded"]) for m in panel.disk_models_view(disk, [])] == [(False, False)] * 3
 
 
-def test_the_folder_honours_the_public_filter(monkeypatch, tmp_path):
+def test_the_public_filter_is_a_display_filter_not_a_detection_one(monkeypatch, tmp_path):
     panel = load(monkeypatch, tmp_path, LLAMA_PUBLIC_MODELS="qwen")
     disk = [{"id": "Qwen3-8B", "size": 1, "mtime": 1}, {"id": "Secret-70B", "size": 2, "mtime": 2}]
 
-    assert [m["id"] for m in panel.disk_models_view(disk, [])] == ["Qwen3-8B"]
+    # Detection keeps the row and marks it: the caller decides what to render,
+    # and the counts can say "one more, not named here".
+    view = panel.disk_models_view(disk, [])
+    assert [(m["id"], m.get("hidden", False)) for m in view] == [
+        ("Qwen3-8B", False), ("Secret-70B", True)]
     # The same predicate, so a file and a router id are hidden alike.
     assert panel.listed_models([{"id": "Secret-70B"}, {"id": "QWEN3-8B"}]) == [{"id": "QWEN3-8B"}]
 
@@ -2702,7 +2709,8 @@ def test_the_slow_readings_are_refreshed_off_the_request_path(monkeypatch, tmp_p
     panel.refresh_slow_readings()
 
     # Both are asked for, and a folder that fails does not stop the next tick.
-    assert calls == [("disk", True), ("comfy", False)]
+    # The disk read is not forced: its TTL keeps one SSH per window.
+    assert calls == [("disk", False), ("comfy", False)]
 
 
 # --- what the panel says about itself ---------------------------------------
@@ -3070,3 +3078,168 @@ def test_a_comma_in_a_process_name_does_not_drop_the_process(panel):
     proc = panel.gpu_status()["gpus"][0]["processes"][0]
 
     assert (proc["pid"], proc["name"], proc["mem_mib"]) == ("4242", "python,worker", 1024)
+
+
+# --- the Unsloth Qwen4 layout ------------------------------------------------
+QWEN = "Qwen4-35B-A3B-UD-IQ4_XS"
+QWEN_WEIGHTS = 22011707392
+QWEN_ENGRAM = 12348030976
+QWEN_MMPROJ = 931145888
+
+
+def find_line(path, size, mtime=1700000000, ident="0:1"):
+    return f"{path}\t{size}\t{mtime}\t{ident}"
+
+
+def qwen_tree(root="/var/lib/llama/models/qwen4"):
+    return [
+        find_line(f"{root}/{QWEN}-00001-of-00002.gguf", QWEN_WEIGHTS, 1793230206, "8:10"),
+        find_line(f"{root}/engram-IQ4_NL.gguf", QWEN_ENGRAM, 1793230000, "8:11"),
+        find_line(f"{root}/mmproj-F16.gguf", QWEN_MMPROJ, 1793230000, "8:12"),
+        find_line(f"{root}/.cache/huggingface/x.gguf", 1, 1793230000, "8:13"),
+    ]
+
+
+def test_the_qwen4_folder_is_one_complete_model(monkeypatch, tmp_path):
+    # Weights (part 1) + engram + vision projector. The engram is the file that
+    # would have been part 2 in a normal split: the quant is complete, and the
+    # engram is not a model of its own.
+    panel = load(monkeypatch, tmp_path,
+                 LLAMA_MODELS_DIR="/mnt/data/models,/var/lib/llama/models/qwen4")
+    panel.ssh = lambda host, command, timeout=30: Proc("\n".join(qwen_tree()) + "\n")
+
+    models = panel.models_on_disk()
+
+    # The second root is the quant folder itself, so its id has no prefix.
+    assert [m["id"] for m in models] == [QWEN]
+    row = models[0]
+    assert row["size"] == QWEN_WEIGHTS
+    assert row["parts"] == {"have": [1], "of": 2, "complete": True}
+    assert (row["engram"], row["engram_size"]) == (True, QWEN_ENGRAM)
+    assert (row["vision"], row["mmproj_size"]) == (True, QWEN_MMPROJ)
+    assert row["path"].endswith("-00001-of-00002.gguf")
+
+
+def test_the_shard_suffix_crosses_to_the_preset_name(panel):
+    assert panel.model_key(f"qwen4/{QWEN}-00001-of-00002.gguf") == QWEN.lower()
+    assert panel.model_key(f"{QWEN}-00002-of-00002") == QWEN.lower()
+    assert panel.model_key("../qwen4/" + QWEN) == QWEN.lower()
+
+
+def test_two_roots_send_one_find_with_both_paths(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path,
+                 LLAMA_MODELS_DIR="/mnt/data/models, /var/lib/llama/models/qwen4")
+    seen = []
+    panel.ssh = lambda host, command, timeout=30: seen.append(command) or Proc()
+
+    panel.models_on_disk()
+
+    assert len(seen) == 1
+    assert "/mnt/data/models" in seen[0]
+    assert "/var/lib/llama/models/qwen4" in seen[0]
+
+
+def test_a_symlink_and_its_target_are_listed_once(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path,
+                 LLAMA_MODELS_DIR="/mnt/data/models,/var/lib/llama/models")
+    lines = [
+        find_line("/mnt/data/models/Swift.gguf", 2048, ident="9:1"),
+        find_line("/var/lib/llama/models/Swift.gguf", 2048, ident="9:1"),
+        find_line("/var/lib/llama/models/qwen4/engram-IQ4_NL.gguf", 10, ident="9:2"),
+    ]
+    panel.ssh = lambda host, command, timeout=30: Proc("\n".join(lines) + "\n")
+
+    assert [m["id"] for m in panel.models_on_disk()] == ["Swift"]
+
+
+def test_a_real_split_is_complete_and_a_lone_part_is_not(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models")
+    pair = [
+        find_line("/mnt/models/q/x-00001-of-00002.gguf", 10, ident="1:1"),
+        find_line("/mnt/models/q/x-00002-of-00002.gguf", 10, ident="1:2"),
+    ]
+    panel.ssh = lambda host, command, timeout=30: Proc("\n".join(pair) + "\n")
+    assert panel.models_on_disk()[0]["parts"] == {"have": [1, 2], "of": 2, "complete": True}
+
+    panel.DISK_STATE["at"] = 0
+    panel.ssh = lambda host, command, timeout=30: Proc(pair[0] + "\n")
+    assert panel.models_on_disk()[0]["parts"] == {"have": [1], "of": 2, "complete": False}
+
+
+def test_a_failed_root_keeps_the_rows_the_other_printed(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path,
+                 LLAMA_MODELS_DIR="/mnt/data/models,/var/lib/llama/models/qwen4")
+    panel.ssh = lambda host, command, timeout=30: Proc(
+        find_line("/mnt/data/models/Swift.gguf", 2048) + "\n",
+        returncode=1, stderr="find: '/var/lib/llama/models/qwen4': Permission denied")
+
+    assert [m["id"] for m in panel.models_on_disk()] == ["Swift"]
+    assert panel.DISK_STATE["partial"] is True
+
+
+def test_a_timeout_keeps_the_rows_it_printed(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models")
+
+    def fake_run(cmd, timeout=30, **kwargs):
+        return panel.subprocess.CompletedProcess(
+            cmd, 124, find_line("/mnt/models/big.gguf", 10) + "\n", "timed out after 8s")
+
+    monkeypatch.setattr(panel.subprocess, "run", fake_run)
+
+    assert [m["id"] for m in panel.models_on_disk()] == ["big"]
+    assert panel.DISK_STATE["partial"] is True
+
+
+def test_the_public_filter_hides_the_row_but_counts_it(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models",
+                 LLAMA_PUBLIC_MODELS=QWEN)
+    stub_gpu(panel, card())
+    panel.llama_models = lambda: [{"id": QWEN, "status": "loaded"},
+                                  {"id": "Secret-70B", "status": "unloaded"}]
+    panel.ssh = lambda host, command, timeout=30: Proc(
+        find_line(f"/mnt/models/{QWEN}-00001-of-00002.gguf", 10) + "\n"
+        + find_line("/mnt/models/Secret-70B.gguf", 10, ident="2:2") + "\n")
+
+    status = panel.status("t")
+
+    assert [m["id"] for m in status["disk_models"]] == [QWEN]
+    assert status["disk_counts"]["hidden"] == 1
+    assert [m["id"] for m in status["llama"]] == [QWEN]
+    assert status["llama_counts"]["hidden"] == 1
+    assert status["models_dir"] == "/mnt/models"
+
+
+def test_a_top_level_symlink_does_not_win_over_the_real_shard(monkeypatch, tmp_path):
+    # The operator symlinked the weights into the scanned folder; the real file
+    # is in the quant folder. The row must keep the shard name so `parts` and
+    # the engram attachment still exist, not lose them to the convenience link.
+    panel = load(monkeypatch, tmp_path,
+                 LLAMA_MODELS_DIR="/mnt/data/models,/var/lib/llama/models/qwen4")
+    lines = [
+        find_line(f"/mnt/data/models/{QWEN}.gguf", QWEN_WEIGHTS, ident="8:10"),
+        find_line(f"/var/lib/llama/models/qwen4/{QWEN}-00001-of-00002.gguf", QWEN_WEIGHTS,
+                  ident="8:10"),
+        find_line("/var/lib/llama/models/qwen4/engram-IQ4_NL.gguf", QWEN_ENGRAM, ident="8:11"),
+    ]
+    panel.ssh = lambda host, command, timeout=30: Proc("\n".join(lines) + "\n")
+
+    row = panel.models_on_disk()[0]
+
+    assert row["id"] == QWEN
+    assert row["parts"] == {"have": [1], "of": 2, "complete": True}
+    assert row["engram"] is True
+
+
+def test_two_projectors_in_one_folder_do_not_add_up(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models")
+    lines = [
+        find_line("/mnt/models/Swift.gguf", 10, ident="1:1"),
+        find_line("/mnt/models/mmproj-Q8_0.gguf", 100, ident="1:2"),
+        find_line("/mnt/models/mmproj-F16.gguf", 200, ident="1:3"),
+    ]
+    panel.ssh = lambda host, command, timeout=30: Proc("\n".join(lines) + "\n")
+
+    row = panel.models_on_disk()[0]
+
+    assert row["vision"] is True
+    assert "mmproj_size" not in row  # ambiguous, not 300

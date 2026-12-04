@@ -17,6 +17,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -786,8 +787,10 @@ def run(cmd, timeout=30, **kwargs):
     """
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kwargs)
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {timeout}s")
+    except subprocess.TimeoutExpired as exc:
+        # The rows a `find` printed before the deadline are still a listing:
+        # throwing them away turned a slow folder into "could not read".
+        return subprocess.CompletedProcess(cmd, 124, exc.stdout or "", exc.stderr or f"timed out after {timeout}s")
     except OSError as exc:
         return subprocess.CompletedProcess(cmd, 127, "", str(exc))
 
@@ -1353,20 +1356,181 @@ DISK_STATE_TTL = 30
 # and the poll happens every five: remembering the failure is what keeps a
 # broken mount from answering the dashboard eight seconds late forever.
 DISK_FAIL_TTL = 30
-DISK_STATE = {"at": 0.0, "value": None, "error": None}
+DISK_STATE = {"at": 0.0, "value": None, "error": None, "partial": False}
+
+
+# The shard suffix llama.cpp writes on a split GGUF: `...-00001-of-00002`.
+# In the Unsloth Qwen4 quants the last shard is the engram table (the n-gram
+# embedding llama.cpp takes with `--ple`), not more weights, so a quant with
+# shard 1 plus its engram is a complete model.
+SHARD_SUFFIX = re.compile(r"^(?P<stem>.+)-(?P<part>\d{5})-of-(?P<total>\d{5})$")
+
+
+def disk_roots():
+    """The folders to scan: LLAMA_MODELS_DIR accepts a comma-separated list."""
+    return [root.strip() for root in (LLAMA_MODELS_DIR or "").split(",") if root.strip()]
+
+
+def _path_root(path, roots):
+    """The configured root a scanned path belongs to, and the path inside it."""
+    for root in sorted(roots, key=len, reverse=True):
+        prefix = root.rstrip("/") + "/"
+        if path.startswith(prefix):
+            return root, path[len(prefix):]
+    return (roots[0] if roots else ""), path.lstrip("/")
+
+
+def _disk_entries(lines, roots):
+    """The find output as entries, deduplicated by the file behind a symlink.
+
+    Two roots can reach the same file (a symlink under one, the real file under
+    the other): `dev:ino` is the same for both, and the real file wins, because
+    only its path carries the shard name the router's preset does not.
+    """
+    chosen = {}
+    for line in lines:
+        parts = line.split("\t")
+        link = ""
+        if len(parts) == 3:
+            # The oldest shape (name, size, mtime), still accepted.
+            path, size, mtime = parts
+            path, ident = f"{roots[0].rstrip('/')}/{path}" if roots else path, None
+        elif len(parts) == 4:
+            path, size, mtime, ident = parts
+        elif len(parts) == 5:
+            path, link, size, mtime, ident = parts
+        else:
+            log.warning("models folder: skipping unreadable line %r", line)
+            continue
+        if ident is not None and not re.fullmatch(r"\d+:\d+", ident):
+            log.warning("models folder: skipping unreadable line %r", line)
+            continue
+        try:
+            root, rel = _path_root(path, roots)
+            entry = {"path": path, "link": link, "size": int(size),
+                     "mtime": int(float(mtime)), "rel": rel, "root": root, "ident": ident}
+        except ValueError:
+            log.warning("models folder: skipping unreadable line %r", line)
+            continue
+        # find prunes these, but the parser is also fed by tests and by an
+        # older find: a download cache is never a model.
+        if any(part in (".cache", ".git", ".locks") for part in rel.split("/")[:-1]):
+            continue
+        if ident is None:
+            chosen[("path", root, rel)] = entry
+            continue
+        current = chosen.get(ident)
+        if current is None or _prefer_entry(entry, current):
+            chosen[ident] = entry
+    return list(chosen.values())
+
+
+def _prefer_entry(candidate, current):
+    """Keep the entry that names the file, then the shortest path.
+
+    `find -L` follows the links, so `%l` is empty for a symlink and cannot tell
+    it from its target. What it can tell is the name: the real file inside a
+    quant folder carries the shard suffix, while a convenience symlink at the
+    top of another root usually does not. Keeping the shard keeps `parts` and
+    the engram attachment; otherwise the shortest path wins.
+    """
+    def score(entry):
+        name = entry["rel"].rsplit("/", 1)[-1]
+        stem = name[:-5] if name.lower().endswith(".gguf") else name
+        return (0 if SHARD_SUFFIX.match(stem) else 1,
+                entry["rel"].count("/"), len(entry["rel"]))
+    return score(candidate) < score(current)
+
+
+def _model_rows(entries):
+    """One row per model, with its shards, engram and projector folded in.
+
+    A quant lives in its own folder. The first shard is the model, a later
+    shard (or a file named `engram-*`) is the n-gram table, and `mmproj` is the
+    vision projector. The last two are not models of their own: they are
+    labelled on the row they belong to, and the engram is optional.
+    """
+    by_dir = {}
+    for entry in entries:
+        rel = entry["rel"]
+        directory, _, base = rel.rpartition("/")
+        stem = base[:-5] if base.lower().endswith(".gguf") else base
+        low = stem.lower()
+        # The directory is relative to its own root: the same "" from two roots
+        # is not the same folder, and an engram must not attach across roots.
+        folder = (entry["root"], directory)
+        group = by_dir.setdefault(folder, {"models": {}, "engrams": [], "vision": []})
+        if low.startswith("mmproj"):
+            group["vision"].append(entry)
+            continue
+        if "engram" in low:
+            group["engrams"].append(entry)
+            continue
+        shard = SHARD_SUFFIX.match(stem)
+        if shard:
+            name = shard.group("stem")
+            info = group["models"].setdefault(name, {"rel": rel, "size": 0, "mtime": 0,
+                                                     "parts": set(), "total": 0})
+            info["parts"].add(int(shard.group("part")))
+            info["total"] = max(info["total"], int(shard.group("total")))
+            if int(shard.group("part")) == 1:
+                info["rel"] = rel
+        else:
+            info = group["models"].setdefault(stem, {"rel": rel, "size": 0, "mtime": 0,
+                                                     "parts": {1}, "total": 1})
+        info["size"] += entry["size"]  # weights only; the engram is reported apart
+        info["mtime"] = max(info["mtime"], entry["mtime"])
+
+    rows = []
+    for (_root, directory), group in by_dir.items():
+        models = group["models"]
+        if not models:
+            # A folder with only an engram or a projector is not a model.
+            continue
+        for name, info in models.items():
+            row = {"id": f"{directory}/{name}" if directory else name,
+                   "size": info["size"], "mtime": info["mtime"]}
+            total = info["total"] or 1
+            missing = [part for part in range(1, total + 1) if part not in info["parts"]]
+            # Components are attached to the only model in the folder; with more
+            # than one, guessing which engram belongs to which would be wrong.
+            if len(models) == 1 and group["engrams"]:
+                row["engram"] = True
+                row["engram_size"] = sum(entry["size"] for entry in group["engrams"])
+                if missing == [total]:
+                    # The last shard is this engram: the quant is complete.
+                    missing = []
+            if len(models) == 1 and group["vision"]:
+                row["vision"] = True
+                # Two projectors in one folder are two precisions, not a sum:
+                # the label survives, the number does not.
+                if len(group["vision"]) == 1:
+                    row["mmproj_size"] = group["vision"][0]["size"]
+            if total > 1:
+                row["parts"] = {"have": sorted(info["parts"]), "of": total,
+                                "complete": not missing}
+            if info["rel"] != f"{row['id']}.gguf":
+                row["path"] = info["rel"]
+            rows.append(row)
+    return sorted(rows, key=lambda model: model["id"].casefold())
 
 
 def models_on_disk(force=False):
-    """The .gguf files in LLAMA_MODELS_DIR, as llama.cpp sees them.
+    """The GGUF models under LLAMA_MODELS_DIR, as llama.cpp sees them.
 
-    `-L` is what makes this useful: several models here are symlinks into the
-    pool, and without it `%s` is the size of the link, not of the file.
+    One `find` over every configured root, two levels deep: Unsloth keeps each
+    quant in its own folder (`<quant>/...-00001-of-00002.gguf` plus the engram).
+    `%p` is the path as it was scanned and `%D:%i` the identity of the file
+    behind it, so a symlink and its target are listed once.
 
     One SSH round trip per cache window: /api/status is polled every five
     seconds and this is a full second of it, while the folder changes at the
     speed of a `cp`. A failure is remembered for its own, shorter window: it is
     the same 8 s and a folder that comes back is seen within half a minute.
     """
+    roots = disk_roots()
+    if not roots:
+        return []
     if not force and time.time() - DISK_STATE["at"] < (
             DISK_FAIL_TTL if DISK_STATE["error"] else DISK_STATE_TTL):
         if DISK_STATE["error"]:
@@ -1374,41 +1538,29 @@ def models_on_disk(force=False):
         if DISK_STATE["value"] is not None:
             return DISK_STATE["value"]
     command = (
-        f"find -L {shlex.quote(LLAMA_MODELS_DIR)} -maxdepth 1 -type f -name '*.gguf' "
-        "-printf '%f\\t%s\\t%T@\\n'"
+        "find -L " + " ".join(shlex.quote(root) for root in roots) +
+        " -mindepth 1 -maxdepth 2 \\( -name .cache -o -name .git -o -name .locks \\) -prune "
+        "-o -type f -name '*.gguf' -printf '%p\\t%l\\t%s\\t%T@\\t%D:%i\\n'"
     )
     # Eight seconds: the dashboard polls every five, and PROBE_POOL has six
     # workers for six probes, so a probe slower than the poll never gives its
     # worker back. A hung SSH is not worth the whole card.
     p = ssh(AI_HOST, ai_cmd(command), timeout=8)
     rows = [line for line in p.stdout.splitlines() if line.strip()]
-    models = []
-    for line in rows:
-        parts = line.split("\t")
-        if len(parts) != 3:
-            log.warning("models folder: skipping unreadable line %r", line)
-            continue
-        name, size, mtime = parts
-        try:
-            model = {"id": name.removesuffix(".gguf"), "size": int(size), "mtime": int(float(mtime))}
-        except ValueError:
-            log.warning("models folder: skipping unreadable line %r", line)
-            continue
-        # A projector is not a model: the router does not publish it as one.
-        if not name.lower().startswith("mmproj"):
-            models.append(model)
+    models = _model_rows(_disk_entries(rows, roots))
     # A folder with one unreadable subdirectory still lists the rest: `find`
     # says so on stderr and exits non-zero, but what it printed is a listing.
     if p.returncode != 0:
         if not rows:
-            log.warning("models folder: could not read %s: %s", LLAMA_MODELS_DIR,
+            log.warning("models folder: could not read %s: %s", ", ".join(roots),
                         (p.stderr or p.stdout).strip()[:500])
-            DISK_STATE.update({"at": time.time(), "value": None, "error": "could not read the models folder"})
+            DISK_STATE.update({"at": time.time(), "value": None, "partial": False,
+                               "error": "could not read the models folder"})
             raise RuntimeError("could not read the models folder")
-        log.debug("find -L %s exited %s: %s", LLAMA_MODELS_DIR, p.returncode,
+        log.debug("find over %s exited %s: %s", ", ".join(roots), p.returncode,
                   (p.stderr or p.stdout).strip())
-    models.sort(key=lambda m: m["id"])
-    DISK_STATE.update({"at": time.time(), "value": models, "error": None})
+    DISK_STATE.update({"at": time.time(), "value": models, "error": None,
+                       "partial": bool(p.returncode)})
     return models
 
 
@@ -1434,19 +1586,28 @@ def model_key(name):
     base = str(name or "").rsplit("/", 1)[-1]
     if base.lower().endswith(".gguf"):
         base = base[:-len(".gguf")]
+    # The folder lists the first shard; the router lists the preset name. Both
+    # sides lose the suffix so the load mark crosses to the file.
+    base = re.sub(r"-\d{5}-of-\d{5}$", "", base)
     return base.lower()
 
 
 def disk_models_view(models, served=()):
     """The folder says what there is, the router what it serves: mark both.
 
-    A router that does not answer costs the marks, never the listing.
+    A router that does not answer costs the marks, never the listing. The
+    display filter (`LLAMA_PUBLIC_MODELS`) is applied by the caller, not here:
+    a model hidden by policy is still a model the folder detected, and the
+    counts have to be able to say so.
     """
     states = {model_key(m.get("id")): str(m.get("status") or "") for m in served or ()}
     view = []
-    for model in listed_models(models):
+    for model in models:
         key = model_key(model.get("id"))
-        view.append({**model, "served": key in states, "loaded": states.get(key, "").startswith("load")})
+        row = {**model, "served": key in states, "loaded": states.get(key, "").startswith("load")}
+        if not public_model(model):
+            row["hidden"] = True
+        view.append(row)
     return view
 
 
@@ -2294,7 +2455,9 @@ def refresh_slow_readings():
     """
     if LLAMA_MODELS_DIR:
         with contextlib.suppress(Exception):
-            models_on_disk(force=True)
+            # Not forced: DISK_STATE_TTL keeps the SSH to one per window, and a
+            # broken root costs one 8 s attempt per window, not one per tick.
+            models_on_disk()
     if COMFY:
         with contextlib.suppress(Exception):
             comfy_state()
@@ -2587,10 +2750,25 @@ def status(_: str = Depends(require_auth)):
             "loaded": sum(1 for model in models if model["status"] == "loaded"),
             "loading": len(loading),
         }
+        hidden = len(models) - len(out["llama"])
+        if hidden:
+            out["llama_counts"]["hidden"] = hidden
     if isinstance(disk, Exception):
         out["disk_models"] = {"error": str(disk)}
+        out["disk_counts"] = {"total": 0, "hidden": 0, "served": 0, "partial": False}
     else:
-        out["disk_models"] = disk_models_view(disk, models if isinstance(models, list) else [])
+        view = disk_models_view(disk, models if isinstance(models, list) else [])
+        visible = [model for model in view if not model.get("hidden")]
+        out["disk_models"] = visible
+        # Detection is not the display filter: a model hidden by
+        # LLAMA_PUBLIC_MODELS is counted, so the page can say "N more".
+        out["disk_counts"] = {
+            "total": len(view),
+            "hidden": len(view) - len(visible),
+            "served": sum(1 for model in visible if model["served"]),
+            "partial": bool(DISK_STATE.get("partial")),
+        }
+    out["models_dir"] = LLAMA_MODELS_DIR
     comfyui = out.get("comfyui")
     if not isinstance(comfyui, dict):
         out["comfyui"] = {"state": "unknown", "error": "unexpected answer"}
