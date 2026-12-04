@@ -3243,3 +3243,103 @@ def test_two_projectors_in_one_folder_do_not_add_up(monkeypatch, tmp_path):
 
     assert row["vision"] is True
     assert "mmproj_size" not in row  # ambiguous, not 300
+
+
+# --- the bytes a timeout hands back -----------------------------------------
+def test_a_timed_out_command_is_text_not_bytes(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path)
+
+    def fake_run(cmd, timeout=30, **kwargs):
+        raise panel.subprocess.TimeoutExpired(cmd, timeout, output=b"@@tools\n",
+                                              stderr=b"timed out after 8s")
+
+    monkeypatch.setattr(panel.subprocess, "run", fake_run)
+    done = panel.run(["ssh"], timeout=1)
+
+    # TimeoutExpired carries bytes even under text=True; every caller compares
+    # these with strings.
+    assert (done.returncode, done.stdout, done.stderr) == (
+        124, "@@tools\n", "timed out after 8s")
+
+
+def test_a_wedged_card_host_is_a_probe_failure_not_a_crash(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path)
+
+    def fake_run(cmd, timeout=30, **kwargs):
+        raise panel.subprocess.TimeoutExpired(cmd, timeout, output=b"", stderr=b"hang")
+
+    monkeypatch.setattr(panel.subprocess, "run", fake_run)
+    probe = panel.probe_cards()
+
+    assert probe["host_ok"] is False and probe["reason"] == "ssh"
+    assert probe["errors"] and isinstance(probe["errors"][0], str)
+
+
+def test_an_unserialisable_state_is_visible_and_failed(tmp_path, monkeypatch):
+    panel = load(monkeypatch, tmp_path)
+    monkeypatch.setattr(panel, "STATE_PATH", str(tmp_path / "auto.json"))
+    panel.state["bad"] = {1, 2}  # a set is not JSON
+
+    panel.save_state()
+
+    assert panel.STATE_WRITABLE is False
+    assert panel.STATE_SAVE_FAILURES == 1
+
+
+def test_the_state_backup_holds_no_more_than_the_live_file(tmp_path, monkeypatch):
+    panel = load(monkeypatch, tmp_path)
+    target = tmp_path / "auto.json"
+    monkeypatch.setattr(panel, "STATE_PATH", str(target))
+
+    panel.save_state()
+    panel.save_state()
+    backup = tmp_path / "auto.json.bak"
+
+    assert oct(backup.stat().st_mode & 0o777) == "0o600"
+
+
+def test_an_inode_of_zero_is_not_an_identity(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models")
+    lines = [find_line(f"/mnt/models/{name}.gguf", 10, ident="0:0") for name in ("a", "b", "c")]
+    panel.ssh = lambda host, command, timeout=30: Proc("\n".join(lines) + "\n")
+
+    assert sorted(m["id"] for m in panel.models_on_disk()) == ["a", "b", "c"]
+
+
+def test_a_row_outside_every_root_is_not_a_model(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models")
+    panel.ssh = lambda host, command, timeout=30: Proc(
+        find_line("/elsewhere/x.gguf", 10) + "\n")
+
+    assert panel.models_on_disk() == []
+
+
+def test_a_record_cut_by_the_deadline_is_dropped(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models")
+    panel.ssh = lambda host, command, timeout=30: Proc(
+        find_line("/mnt/models/big.gguf", 10) + "\n/mnt/models/q/Swif",
+        returncode=124, stderr="timed out")
+
+    assert [m["id"] for m in panel.models_on_disk()] == ["big"]
+
+
+def test_a_model_named_engram_is_a_model(monkeypatch, tmp_path):
+    # Only the `engram-<quant>` component is folded; a model whose name
+    # contains "Engram" is not swallowed.
+    panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/mnt/models")
+    panel.ssh = lambda host, command, timeout=30: Proc(
+        find_line("/mnt/models/engram/Qwen3-Engram-8B.gguf", 10) + "\n")
+
+    assert [m["id"] for m in panel.models_on_disk()] == ["engram/Qwen3-Engram-8B"]
+
+
+def test_metrics_are_not_blind_without_a_dashboard(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path)
+    stub_gpu(panel, card(util="55"))
+    panel.PROBE_STATE.update({"ok": True, "cards": 1, "reason": "ok"})
+
+    panel.observe_cards()
+    body = panel.metrics_text()
+
+    assert "gpu_panel_gpu_utilization_ratio{" in body
+    assert "gpu_panel_auto_enabled 1" in body

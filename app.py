@@ -402,6 +402,10 @@ PROBE_FAILING = {}
 PROBE_FAILURES = {}
 # The last /api/status answer, for /metrics: a scrape never touches SSH.
 LAST_STATUS = {}
+# What the tick itself last read. /metrics must not be blind until someone
+# opens the dashboard: this is updated by the tick, from the cards it already
+# probed, with no extra SSH.
+LAST_CARDS = {"at": 0.0, "gpus": [], "auto": {}}
 
 @contextlib.asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -620,8 +624,13 @@ def save_state():
     with STATE_LOCK:
         try:
             blob = json.dumps(dict(state), indent=2)
-        except TypeError as exc:  # a non-serialisable value would otherwise vanish
-            log.warning("state is not serialisable: %s", exc)
+        except (TypeError, ValueError) as exc:
+            # A value that cannot be serialised used to be one warning and a
+            # silent no-op: every later save kept failing while /api/status
+            # still said state_writable. Make it visible and retryable.
+            STATE_SAVE_FAILURES += 1
+            STATE_WRITABLE = False
+            log.error("state is not serialisable: %s", exc)
             return
         tmp = f"{STATE_PATH}.tmp"
         backup = f"{STATE_PATH}.bak"
@@ -630,6 +639,8 @@ def save_state():
             if os.path.exists(STATE_PATH):
                 try:
                     shutil.copyfile(STATE_PATH, backup)
+                    # The backup holds the same revoked nonces as the live file.
+                    os.chmod(backup, 0o600)
                 except OSError as exc:
                     # Not fatal: the new state is still written.
                     log.warning("could not keep a backup of %s: %s", STATE_PATH, exc)
@@ -778,6 +789,18 @@ def require_auth(request: Request) -> str:
 
 
 # --- helpers ---
+def _text(value):
+    """A captured stream as text.
+
+    `subprocess.TimeoutExpired` hands back the raw bytes even when the call was
+    made with `text=True`, so every caller that reads `.stdout` after a timeout
+    would compare bytes with a string.
+    """
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return value or ""
+
+
 def run(cmd, timeout=30, **kwargs):
     """A command, with its timeout and its missing binary turned into a result.
 
@@ -790,7 +813,8 @@ def run(cmd, timeout=30, **kwargs):
     except subprocess.TimeoutExpired as exc:
         # The rows a `find` printed before the deadline are still a listing:
         # throwing them away turned a slow folder into "could not read".
-        return subprocess.CompletedProcess(cmd, 124, exc.stdout or "", exc.stderr or f"timed out after {timeout}s")
+        return subprocess.CompletedProcess(cmd, 124, _text(exc.stdout),
+                                           _text(exc.stderr) or f"timed out after {timeout}s")
     except OSError as exc:
         return subprocess.CompletedProcess(cmd, 127, "", str(exc))
 
@@ -1340,7 +1364,7 @@ def llama_logs(lines=200):
         raise HTTPException(400, "lines must be an integer") from None
     p = ssh(
         AI_HOST,
-        ai_cmd(f"journalctl -u {LLAMA_LOG_UNIT} -n {lines} --no-pager -o short-iso"),
+        ai_cmd(f"journalctl -u {shlex.quote(LLAMA_LOG_UNIT)} -n {lines} --no-pager -o short-iso"),
         timeout=25,
     )
     if p.returncode != 0:
@@ -1377,7 +1401,7 @@ def _path_root(path, roots):
         prefix = root.rstrip("/") + "/"
         if path.startswith(prefix):
             return root, path[len(prefix):]
-    return (roots[0] if roots else ""), path.lstrip("/")
+    return None, None
 
 
 def _disk_entries(lines, roots):
@@ -1391,10 +1415,16 @@ def _disk_entries(lines, roots):
     for line in lines:
         parts = line.split("\t")
         link = ""
+        if len(parts) > 5:
+            # A tab in the file name pushes the fields: split from the right.
+            parts = line.rsplit("\t", 4)
         if len(parts) == 3:
-            # The oldest shape (name, size, mtime), still accepted.
+            # The oldest shape (name, size, mtime), still accepted. A path that
+            # is already absolute is not prefixed again.
             path, size, mtime = parts
-            path, ident = f"{roots[0].rstrip('/')}/{path}" if roots else path, None
+            if roots and not path.startswith("/"):
+                path = f"{roots[0].rstrip('/')}/{path}"
+            ident = None
         elif len(parts) == 4:
             path, size, mtime, ident = parts
         elif len(parts) == 5:
@@ -1405,8 +1435,17 @@ def _disk_entries(lines, roots):
         if ident is not None and not re.fullmatch(r"\d+:\d+", ident):
             log.warning("models folder: skipping unreadable line %r", line)
             continue
+        if ident is not None and ident.rsplit(":", 1)[-1] == "0":
+            # FUSE/NAS mounts report st_ino 0 for every file: using it as
+            # identity would collapse the whole listing into one row.
+            ident = None
         try:
             root, rel = _path_root(path, roots)
+            if root is None:
+                # A truncated line (the 8 s deadline) or a path from a root
+                # that is no longer configured: not a model of this listing.
+                log.warning("models folder: skipping a path outside every root: %r", line[:200])
+                continue
             entry = {"path": path, "link": link, "size": int(size),
                      "mtime": int(float(mtime)), "rel": rel, "root": root, "ident": ident}
         except ValueError:
@@ -1463,7 +1502,8 @@ def _model_rows(entries):
         if low.startswith("mmproj"):
             group["vision"].append(entry)
             continue
-        if "engram" in low:
+        if re.match(r"^engram[-_.]", low):
+            # The component, not a model that happens to be named Engram.
             group["engrams"].append(entry)
             continue
         shard = SHARD_SUFFIX.match(stem)
@@ -1546,7 +1586,11 @@ def models_on_disk(force=False):
     # workers for six probes, so a probe slower than the poll never gives its
     # worker back. A hung SSH is not worth the whole card.
     p = ssh(AI_HOST, ai_cmd(command), timeout=8)
-    rows = [line for line in p.stdout.splitlines() if line.strip()]
+    stdout = p.stdout or ""
+    if p.returncode == 124 and stdout and not stdout.endswith("\n"):
+        # A record the deadline cut in half is not a row: parse what completed.
+        stdout = stdout.rsplit("\n", 1)[0]
+    rows = [line for line in stdout.splitlines() if line.strip()]
     models = _model_rows(_disk_entries(rows, roots))
     # A folder with one unreadable subdirectory still lists the rest: `find`
     # says so on stderr and exits non-zero, but what it printed is a listing.
@@ -1692,7 +1736,7 @@ def comfy_state(force=False):
     now = time.time()
     if not force and COMFY_STATE["value"] and now - COMFY_STATE["at"] < COMFY_STATE["ttl"]:
         return COMFY_STATE["value"]
-    p = ssh(AI_HOST, ai_cmd(f"docker inspect -f '{{{{.State.Status}}}}' {COMFY_CONTAINER}"))
+    p = ssh(AI_HOST, ai_cmd(f"docker inspect -f '{{{{.State.Status}}}}' {shlex.quote(COMFY_CONTAINER)}"))
     value = p.stdout.strip() or "unknown"
     ttl = COMFY_STATE_TTL if value != "unknown" else COMFY_UNKNOWN_TTL
     COMFY_STATE.update({"at": now, "value": value, "ttl": ttl})
@@ -1704,7 +1748,7 @@ def comfy(action):
         raise HTTPException(400, "action must be start, stop or restart")
     if not COMFY:
         return {"action": action, "skipped": "ComfyUI is not configured"}
-    p = ssh(AI_HOST, ai_cmd(f"docker {action} {COMFY_CONTAINER}"), timeout=90)
+    p = ssh(AI_HOST, ai_cmd(f"docker {action} {shlex.quote(COMFY_CONTAINER)}"), timeout=90)
     if p.returncode != 0:
         raise ssh_failure(p, f"ComfyUI did not {action}")
     # The remembered state is now wrong on purpose: ask again.
@@ -1789,7 +1833,7 @@ def immich_ml(action):
     try:
         # Ninety seconds, like ComfyUI: `docker stop` waits out the container's
         # own grace period, and the default thirty gave up in the middle of it.
-        p = ssh(IMMICH_HOST, f"docker {action} {IMMICH_ML_CONTAINER}", timeout=90)
+        p = ssh(IMMICH_HOST, f"docker {action} {shlex.quote(IMMICH_ML_CONTAINER)}", timeout=90)
         if p.returncode != 0:
             raise ssh_failure(p, f"Immich ML did not {action}")
         return {"action": action, "ok": True}
@@ -2290,6 +2334,8 @@ def observe_cards():
     # Before the switch logic and whatever it decides: the inventory has to be
     # kept even when the auto mode is off.
     track_gpus(gpu["gpus"])
+    LAST_CARDS.update({"at": time.time(), "gpus": gpu.get("gpus") or [],
+                       "auto": auto_snapshot()})
     # A saved limit the boot restore could not apply is retried here, off the
     # tick's thread, instead of being abandoned for the process lifetime.
     retry_power_limits(gpu)
@@ -2811,7 +2857,9 @@ GPU_METRICS = (
 def metrics_text():
     """The last answer as Prometheus text: no probe, no SSH, no lock."""
     last = LAST_STATUS or {}
+    snapshot = LAST_CARDS or {}
     ok = bool(PROBE_STATE["ok"])
+    auto = last.get("auto") or snapshot.get("auto") or {}
     lines = [
         "# HELP gpu_panel_up 1 while the panel is serving.",
         "# TYPE gpu_panel_up gauge",
@@ -2830,7 +2878,7 @@ def metrics_text():
         f"gpu_panel_state_writable {1 if STATE_WRITABLE else 0}",
         "# HELP gpu_panel_auto_enabled 1 when the autonomous switch is enabled.",
         "# TYPE gpu_panel_auto_enabled gauge",
-        f"gpu_panel_auto_enabled {1 if (last.get('auto') or {}).get('enabled') else 0}",
+        f"gpu_panel_auto_enabled {1 if auto.get('enabled') else 0}",
         "# HELP gpu_panel_auto_last_tick_timestamp_seconds Unix time of the last auto tick.",
         "# TYPE gpu_panel_auto_last_tick_timestamp_seconds gauge",
         f"gpu_panel_auto_last_tick_timestamp_seconds {AUTO_TICK['at']}",
@@ -2840,7 +2888,8 @@ def metrics_text():
         "# HELP gpu_panel_probe_failures_total Consumer probe answers that raised.",
         "# TYPE gpu_panel_probe_failures_total counter",
     ]
-    for key, count in sorted(PROBE_FAILURES.items()):
+    # A snapshot: status() inserts into the live dict while a scrape runs.
+    for key, count in sorted(dict(PROBE_FAILURES).items()):
         lines.append(f'gpu_panel_probe_failures_total{{probe="{_label(key)}"}} {count}')
     lines += ["# HELP gpu_panel_consumer_up 1 when the consumer is using the card.",
               "# TYPE gpu_panel_consumer_up gauge"]
@@ -2857,7 +2906,7 @@ def metrics_text():
     for key, value in consumers.items():
         lines.append(f'gpu_panel_consumer_up{{consumer="{_label(key)}"}} {value}')
     # A failed probe must not leave the last good readings looking current.
-    gpus = (last.get("gpus") or []) if ok else []
+    gpus = (last.get("gpus") or snapshot.get("gpus") or []) if ok else []
     for name, help_text, field, scale in GPU_METRICS:
         lines.append(f"# HELP {name} {help_text}")
         lines.append(f"# TYPE {name} gauge")

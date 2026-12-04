@@ -378,7 +378,7 @@ function sizeLabel(bytes) {
 // One list for both sources. The router can serve a preset whose file lives
 // outside the scanned folder, and that row must not disappear just because
 // the folder answered.
-function modelRows(disk, llama) {
+function modelRows(disk, llama, listingFailed) {
   const rows = new Map();
   disk.forEach((m) => rows.set(modelKey(m.id), {...m, inFolder: true}));
   llama.forEach((m) => {
@@ -390,9 +390,10 @@ function modelRows(disk, llama) {
       row.served = true;
       row.loaded = status.startsWith('load');
     } else {
-      // Served from outside the folder: a location fact, not a fault.
+      // Served from outside the folder: a location fact, not a fault. When the
+      // folder could not be read, the row says that instead of guessing.
       rows.set(key, {id: m.id, status, served: true, loaded: status.startsWith('load'),
-                     inFolder: false});
+                     inFolder: false, folderRead: !listingFailed});
     }
   });
   return [...rows.values()];
@@ -400,20 +401,31 @@ function modelRows(disk, llama) {
 
 function modelRowHtml(m) {
   const mark = m.loaded ? '●' : (m.served ? '○' : '·');
-  const bits = [m.inFolder ? sizeLabel(m.size) : 'served, not in the models folder'];
+  const where = m.inFolder ? sizeLabel(m.size)
+    : (m.folderRead === false ? 'served, models folder not read' : 'served, not in the models folder');
+  const bits = [where];
   if (m.engram) bits.push(`+${sizeLabel(m.engram_size)} engram`);
   if (m.vision) bits.push(m.mmproj_size ? `+${sizeLabel(m.mmproj_size)} vision` : '+vision');
   if (m.parts && !m.parts.complete) bits.push(`part ${m.parts.have.join('+')}/${m.parts.of} only`);
   return `<div class="mono" style="font-size:12px">${mark} ${esc(m.id)} · ${bits.join(' · ')}</div>`;
 }
 
-function modelListHtml(disk, llama, counts, configured, dir) {
-  const rows = modelRows(disk, llama);
+function modelListHtml(disk, llama, counts, configured, dir, listingFailed) {
+  const rows = modelRows(disk, llama, listingFailed);
+  // The folder and the router often hide the same model: when both report the
+  // same number, it is one population; otherwise they are disjoint.
+  const hiddenDisk = Number(counts && counts.hidden) || 0;
+  const hiddenRouter = Number(counts && counts.hiddenRouter) || 0;
+  const hidden = hiddenDisk && hiddenDisk === hiddenRouter ? hiddenDisk : hiddenDisk + hiddenRouter;
+  const hiddenLine = hidden ? `<div class="k" style="font-size:12px">${hidden} hidden by LLAMA_PUBLIC_MODELS</div>` : '';
   if (!rows.length) {
+    // The error line above already says what happened: "empty" would be a
+    // second, wrong answer about a folder nobody could read.
+    if (listingFailed) return hiddenLine;
+    if (hidden) return hiddenLine;
     if (configured) return '<span class="k">models folder: empty</span>';
     return '<span class="k">models folder: not configured</span>';
   }
-  const hidden = Math.max(Number(counts && counts.hidden) || 0, Number(counts && counts.hiddenRouter) || 0);
   const onDisk = rows.filter((m) => m.inFolder).length;
   const served = rows.filter((m) => m.served).length;
   return rows.map(modelRowHtml).join('')
@@ -884,7 +896,8 @@ async function fetchAndPaint() {
                        hiddenRouter: (s.llama_counts || {}).hidden || 0};
   $('llama-list').innerHTML = routerError + diskError
     + modelListHtml(diskList, llama, modelCounts,
-                    !!(s.configured && s.configured.llama_models_dir), s.models_dir);
+                    !!(s.configured && s.configured.llama_models_dir), s.models_dir,
+                    !!diskError);
 
   const ml = typeof s.immich_ml === 'string' ? s.immich_ml : (s.immich_ml?.error ? 'error' : '—');
   const mp = $('ml-pill');

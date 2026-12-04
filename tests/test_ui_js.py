@@ -440,3 +440,41 @@ def test_an_empty_folder_says_so_instead_of_no_response(tmp_path):
 
     assert "models folder: empty" in shown
     assert "no response" not in shown
+
+
+def test_an_unreadable_folder_is_not_also_called_empty(tmp_path):
+    body = BASE_STATUS + """
+    s.disk_models = {error: 'could not read the models folder'};
+    s.disk_counts = {};
+    s.llama = [{id: 'Qwen4', status: 'loaded'}];
+    const box = {innerHTML: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'llama-list' ? box : original(id));
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.innerHTML;
+    """
+    shown = run(tmp_path, body)
+
+    assert "models folder: could not read the models folder" in shown
+    assert "models folder: empty" not in shown
+    assert "served, models folder not read" in shown
+
+
+def test_a_fully_filtered_folder_says_hidden_not_empty(tmp_path):
+    body = BASE_STATUS + """
+    s.disk_models = [];
+    s.disk_counts = {total: 5, hidden: 5, served: 0, partial: false};
+    const box = {innerHTML: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'llama-list' ? box : original(id));
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.innerHTML;
+    """
+    shown = run(tmp_path, body)
+
+    assert "5 hidden by LLAMA_PUBLIC_MODELS" in shown
+    assert "empty" not in shown
