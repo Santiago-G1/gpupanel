@@ -478,3 +478,32 @@ def test_a_fully_filtered_folder_says_hidden_not_empty(tmp_path):
 
     assert "5 hidden by LLAMA_PUBLIC_MODELS" in shown
     assert "empty" not in shown
+
+
+def test_the_mode_buttons_are_disabled_while_a_transition_runs(tmp_path):
+    body = BASE_STATUS + """
+    s.auto = {enabled: true, mode_busy: true};
+    const buttons = [{disabled: false, dataset: {mode: 'llm'}, setAttribute() {}},
+                     {disabled: false, dataset: {mode: 'idle'}, setAttribute() {}}];
+    document.querySelectorAll = (sel) => (sel === '#modes button' ? buttons : []);
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return buttons.map((b) => b.disabled);
+    """
+    assert run(tmp_path, body) == [True, True]
+
+
+def test_a_write_gets_a_minutes_deadline_while_a_read_keeps_45s(tmp_path):
+    body = """
+    globalThis.AbortSignal = {timeout: (ms) => ({timeout: ms})};
+    const seen = [];
+    fetch = (path, opts) => { seen.push([path, opts.signal && opts.signal.timeout]);
+      return Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+        json: () => Promise.resolve({})}); };
+    await act(null, '/api/mode/llm', {});
+    return seen;
+    """
+    seen = run(tmp_path, body)
+    assert seen[0][1] == 300000          # the write
+    assert seen[1][1] == 45000           # the refresh it triggers

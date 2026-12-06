@@ -270,9 +270,14 @@ function deadline(ms) {
 }
 
 async function api(path, opts) {
-  const r = await fetch(path, Object.assign(
-    {credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, signal: deadline(45000)},
-    opts));
+  opts = opts || {};
+  // A read gets 45 s; a write (mode switch, preload) is budgeted in minutes by
+  // the panel, so aborting it at 45 s reported failure for work still running.
+  const init = Object.assign(
+    {credentials: 'same-origin', headers: {'Content-Type': 'application/json'}}, opts);
+  delete init.timeout;
+  if (!init.signal) init.signal = deadline(opts.timeout || 45000);
+  const r = await fetch(path, init);
   if (r.status === 401) {
     location.href = '/login?next=' + encodeURIComponent(location.pathname);
     throw new Error('session expired');
@@ -303,7 +308,8 @@ async function act(btn, path, body, opts = {}) {
   toast(opts.pending || 'Applying…', 'busy', true);
   let ok = true;
   try {
-    const out = await api(path, {method: 'POST', body: body ? JSON.stringify(body) : undefined});
+    const out = await api(path, {method: 'POST', body: body ? JSON.stringify(body) : undefined,
+                                timeout: 300000});
     const partial = partialErrors(out);
     if (partial.length) {
       ok = false;
@@ -312,7 +318,10 @@ async function act(btn, path, body, opts = {}) {
     return out;
   } catch (e) {
     ok = false;
-    toast('Error: ' + e.message, 'err');
+    // An abort is not a failure: the transition is still running on the panel.
+    const aborted = e && e.name === 'AbortError';
+    toast(aborted ? 'Still running on the panel; refresh in a moment' : 'Error: ' + e.message,
+          aborted ? 'busy' : 'err');
     return null;
   } finally {
     setBusy(btn, false);
@@ -509,6 +518,10 @@ function paintState(s) {
   const cfg = s.configured || {};
   const mode = deriveMode(s);
   pressed('#modes button', (d) => d.mode === mode);
+  // A transition can run for minutes: a second click has nothing to do, and
+  // the panel answers 503 instead of queueing it behind the lock.
+  const modesBusy = !!autoState.mode_busy;
+  document.querySelectorAll('#modes button').forEach((b) => { b.disabled = modesBusy; });
   const now = $('mode-now');
   now.textContent = MODES[mode];
   now.className = 'pill ' + (mode === 'mixed' ? '' : 'acc');

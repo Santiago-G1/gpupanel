@@ -14,6 +14,7 @@ import contextlib
 import copy
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -120,6 +121,10 @@ LOGIN_DELAY = number("LOGIN_DELAY", 0.4, float)
 # Addresses whose `X-Forwarded-For` is believed. Empty means none: a client that
 # reaches the panel directly writes that header itself.
 TRUSTED_PROXIES = [p.strip() for p in (optional("TRUSTED_PROXIES") or "").split(",") if p.strip()]
+# A shared header the reverse proxy adds: the only way to prove a request came
+# through it when Docker rewrites the peer address (the container sees the
+# bridge gateway, not the proxy).
+PROXY_SECRET = optional("PROXY_SECRET")
 STATE_PATH = optional("STATE_PATH") or "/state/auto.json"
 
 # --- the consumers, each one optional ---
@@ -332,6 +337,14 @@ DEFAULTS = {
 logging.basicConfig(level=logging.INFO, datefmt="%Y-%m-%dT%H:%M:%S%z",
                     format="%(asctime)s %(levelname)s %(name)s[%(threadName)s]: %(message)s")
 log = logging.getLogger("gpu-panel")
+# TRUSTED_PROXIES accepts single addresses and CIDR blocks (the Docker bridge
+# is 172.x when the panel is published through it).
+TRUSTED_NETWORKS = []
+for _entry in TRUSTED_PROXIES:
+    try:
+        TRUSTED_NETWORKS.append(ipaddress.ip_network(_entry, strict=False))
+    except ValueError:
+        log.warning("TRUSTED_PROXIES: %r is not an address or a network; ignored", _entry)
 
 # Derived from the credentials: rotating either one logs every browser out.
 SESSION_KEY = hashlib.sha256(f"session|{PANEL_PASSWORD}|{PANEL_TOKEN}".encode()).digest()
@@ -353,9 +366,21 @@ POWER_LOCK = threading.Lock()
 # One consumer transition at a time: `/api/mode` and the auto tick both move
 # the same containers, and the tick skips its actions while a mode change runs.
 MODE_LOCK = threading.Lock()
+# A transition can run for minutes; a second click used to wait forever and
+# then execute after the browser had given up. The gate answers 503 instead.
+MODE_LOCK_TIMEOUT = 20.0
+MODE_STATE = {"busy": False, "since": 0.0}
 # One restore (or retry) at a time: the boot thread and a later tick must not
 # both drive the same card, and the flag is what stops a retry per tick.
-POWER_RESTORE = {"running": False}
+POWER_RESTORE = {"running": False, "cards": None}
+# One owner for the restore thread, and a retry schedule that backs off instead
+# of spawning a fresh attempt on every tick.
+RESTORE_LOCK = threading.Lock()
+POWER_BACKOFF = (60, 120, 300, 900, 1800)
+POWER_GIVE_UP = 8
+POWER_RETRY = {"next": 0.0, "tries": 0, "keys": frozenset()}
+# A limit whose card never comes back is logged once, not once per attempt.
+POWER_NOTE = {"at": 0.0, "text": None}
 # One kernel-evidence SSH at a time. The dashboard polls every 5 s, and every
 # caller that sees a change before one of them has recorded it would otherwise
 # run its own `journalctl` of up to 20 s on a host whose card is falling off
@@ -414,7 +439,7 @@ async def lifespan(_app: FastAPI):
     check_state_writable()
     if COMFY and not COMFY_API:
         log.info("ComfyUI: COMFY_URL is not set, so the idle release cannot see its queue")
-    threading.Thread(target=restore_power_limits, name="restore-power", daemon=True).start()
+    _start_restore(attempts=20, delay=30)
     task = asyncio.create_task(auto_loop())
     try:
         yield
@@ -710,13 +735,39 @@ def _b64d(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
-def is_https(request: Request) -> bool:
-    return request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
-
-
 def same_text(a: str, b: str) -> bool:
     """compare_digest for text. A non-ASCII password must be a 401, not a 500."""
     return secrets.compare_digest(a.encode("utf-8", "replace"), b.encode("utf-8", "replace"))
+
+
+def is_trusted_proxy(request: Request) -> bool:
+    """Whether forwarded headers from this request may be believed.
+
+    Two proofs: the peer is a configured address/network, or the request carries
+    the shared `X-Panel-Proxy-Token` the proxy adds. The second one exists
+    because Docker NAT hides the proxy's address behind the bridge gateway.
+    """
+    if PROXY_SECRET and same_text(request.headers.get("x-panel-proxy-token", ""), PROXY_SECRET):
+        return True
+    peer = getattr(getattr(request, "client", None), "host", None) or ""
+    if peer in TRUSTED_PROXIES:
+        return True
+    try:
+        address = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    return any(address in network for network in TRUSTED_NETWORKS)
+
+
+def is_https(request: Request) -> bool:
+    if is_trusted_proxy(request):
+        # A proxy may append: the first value is the one it saw.
+        proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if proto:
+            return proto == "https"
+    url = getattr(request, "url", None)
+    scheme = getattr(url, "scheme", "") or str(url or "").split(":", 1)[0]
+    return scheme == "https"
 
 
 def make_session(user: str) -> str:
@@ -786,6 +837,28 @@ def require_auth(request: Request) -> str:
             raise HTTPException(403, "cross-origin request rejected")
         return user
     raise HTTPException(401, "unauthorized")
+
+
+@contextlib.contextmanager
+def mode_gate(operation="mode change", mode=None):
+    """One consumer transition at a time, with a bounded wait.
+
+    `/api/mode` holds it for the whole multi-minute move; a manual consumer
+    action takes it for its own side effect. When it is busy the caller gets a
+    503 that names the holder, not a request that hangs past every proxy
+    timeout and then fires in the background.
+    """
+    if not MODE_LOCK.acquire(timeout=MODE_LOCK_TIMEOUT):
+        holder = MODE_STATE.get("operation") or "another consumer transition"
+        raise HTTPException(503, f"{holder} is already running; retry in a minute",
+                            headers={"Retry-After": "5"})
+    MODE_STATE.update({"busy": True, "since": time.time(),
+                       "operation": operation, "mode": mode})
+    try:
+        yield
+    finally:
+        MODE_STATE.update({"busy": False, "since": 0.0, "operation": None, "mode": None})
+        MODE_LOCK.release()
 
 
 # --- helpers ---
@@ -1980,6 +2053,7 @@ def auto_snapshot():
         "tick_failures": AUTO_TICK["failures"],
         "power_limits_unapplied": dict(state.get("power_limits_unapplied") or {}),
         "recent_actions": list(state.get("actions") or [])[-10:],
+        "mode_busy": bool(MODE_STATE["busy"]),
     }
 
 
@@ -2361,9 +2435,12 @@ def auto_tick():
     if not MODE_LOCK.acquire(blocking=False):
         observe_cards()
         return
+    MODE_STATE.update({"busy": True, "since": time.time(),
+                       "operation": "auto tick", "mode": None})
     try:
         _auto_tick()
     finally:
+        MODE_STATE.update({"busy": False, "since": 0.0, "operation": None, "mode": None})
         MODE_LOCK.release()
 
 
@@ -2574,14 +2651,17 @@ def client_key(request):
     believed at all: the panel is reachable directly too.
     """
     peer = getattr(getattr(request, "client", None), "host", None) or "unknown"
-    if peer not in TRUSTED_PROXIES:
+    if not is_trusted_proxy(request):
         return peer
     hops = [hop.strip() for hop in request.headers.get("x-forwarded-for", "").split(",") if hop.strip()]
-    # Right to left, skipping the proxies: the first address that is not one of
-    # ours is the client, and everything left of it is the client's own text.
-    for hop in reversed(hops):
-        if hop not in TRUSTED_PROXIES:
-            return hop
+    if hops:
+        # The leftmost entry is the client the proxy saw. A malformed one is
+        # the client's own text: fall back to the peer instead of trusting it.
+        try:
+            ipaddress.ip_address(hops[0])
+        except ValueError:
+            return peer
+        return hops[0]
     return peer
 
 
@@ -2739,6 +2819,16 @@ def status(_: str = Depends(require_auth)):
     futures = submit_probes(jobs)
     gpu = gpu_status()
     out = {"gpu": gpu, "gpus": gpu.pop("gpus"), "auto": auto_snapshot()}
+    # One consumer transition at a time, and the page can say which one:
+    # mode_gate and the auto tick publish the holder here.
+    out["busy"] = {
+        "operation": MODE_STATE.get("operation"),
+        "mode": MODE_STATE.get("mode"),
+        "seconds": int(time.time() - MODE_STATE["since"]) if MODE_STATE["busy"] else 0,
+        "power_restore": bool(POWER_RESTORE["running"]),
+        "power_retry_in": (max(0, int(POWER_RETRY["next"] - time.time()))
+                           if state.get("power_limits_unapplied") else 0),
+    }
     # A promise the panel keeps: settings that say "saved" and then do not
     # survive a restart are worse than a visible failure.
     out["state_writable"] = STATE_WRITABLE
@@ -3005,7 +3095,7 @@ def set_mode(mode: str, _: str = Depends(require_auth)):
     that read the cards before the operator clicked could stop a consumer the
     operator had just brought back (or bring one back that was just stopped).
     """
-    with MODE_LOCK:
+    with mode_gate(f"mode {mode}", mode):
         return _set_mode(mode)
 
 
@@ -3170,7 +3260,7 @@ def restore_power_limits(attempts=20, delay=30):
     """
     with STATE_LOCK:
         pending = list(state.get("power_limits") or {})
-    POWER_RESTORE["running"] = True
+    cards = POWER_RESTORE.pop("cards", None)
     try:
         for attempt in range(attempts):
             if not pending:
@@ -3179,16 +3269,51 @@ def restore_power_limits(attempts=20, delay=30):
                 time.sleep(delay)
             try:
                 with POWER_LOCK:
-                    pending = _restore_power_limits(pending, attempt, attempts)
+                    pending = _restore_power_limits(pending, attempt, attempts, cards)
             except Exception as exc:  # noqa: BLE001 - the dashboard must come up anyway
                 log.warning("power limits: %s (attempt %d/%d)", exc, attempt + 1, attempts)
             _mark_power_pending(pending)
+            cards = None  # the next attempt reads the cards itself
         if pending:
             log.warning("power limits: %d card(s) not applied in %d attempts: %s",
                         len(pending), attempts, ", ".join(pending))
-            record_action(f"power limits: {len(pending)} card(s) not applied")
+            _record_power_once(f"power limits: {len(pending)} card(s) not applied")
     finally:
-        POWER_RESTORE["running"] = False
+        with RESTORE_LOCK:
+            POWER_RESTORE["running"] = False
+            if not pending:
+                POWER_RETRY.update({"next": 0.0, "tries": 0, "keys": frozenset()})
+        POWER_RESTORE.pop("cards", None)
+
+
+def _record_power_once(text):
+    """The same power outcome is one action line per hour, not one per tick."""
+    now = time.time()
+    if POWER_NOTE["text"] == text and now - POWER_NOTE["at"] < 3600:
+        return
+    POWER_NOTE.update({"at": now, "text": text})
+    record_action(text)
+
+
+def _start_restore(**kwargs):
+    """Start the restore thread, or say it is already running.
+
+    The flag is claimed here, under its lock, before the thread starts: the
+    boot thread and the tick used to check and set it in different places, so
+    two restores could overlap and clear each other's flag.
+    """
+    with RESTORE_LOCK:
+        if POWER_RESTORE["running"]:
+            return False
+        POWER_RESTORE["running"] = True
+    try:
+        threading.Thread(target=restore_power_limits, kwargs=kwargs,
+                         name="restore-power", daemon=True).start()
+    except Exception:
+        with RESTORE_LOCK:
+            POWER_RESTORE["running"] = False
+        raise
+    return True
 
 
 def _mark_power_pending(pending):
@@ -3208,24 +3333,44 @@ def _mark_power_pending(pending):
 
 
 def retry_power_limits(gpu):
-    """One restore attempt from the tick, never two at once and never blocking."""
+    """One restore attempt from the tick, never two at once and never blocking.
+
+    Backed off: a key whose card is gone cannot resolve, and retrying it every
+    20 s wrote two fsyncs and two action slots each time, wiping the audit ring
+    in minutes. After a few tries it stops and leaves the saved value alone
+    until the pending set changes.
+    """
     with STATE_LOCK:
         pending = dict(state.get("power_limits_unapplied") or {})
-    if not pending or POWER_RESTORE["running"] or not gpu.get("gpus"):
+    if not pending:
+        POWER_RETRY.update({"next": 0.0, "tries": 0, "keys": frozenset()})
         return
-    POWER_RESTORE["running"] = True
-    threading.Thread(target=restore_power_limits, kwargs={"attempts": 1, "delay": 0},
-                     name="retry-power", daemon=True).start()
+    keys = frozenset(pending)
+    if keys != POWER_RETRY["keys"]:
+        POWER_RETRY.update({"keys": keys, "tries": 0, "next": 0.0})
+    now = time.time()
+    if (not gpu.get("gpus") or POWER_RESTORE["running"] or now < POWER_RETRY["next"]
+            or POWER_RETRY["tries"] >= POWER_GIVE_UP):
+        return
+    POWER_RETRY["tries"] += 1
+    POWER_RETRY["next"] = now + POWER_BACKOFF[min(POWER_RETRY["tries"] - 1,
+                                                  len(POWER_BACKOFF) - 1)]
+    POWER_RESTORE["cards"] = gpu.get("gpus")
+    if not _start_restore(attempts=1, delay=0):
+        POWER_RESTORE.pop("cards", None)
 
 
-def _restore_power_limits(pending, attempt, attempts):
+def _restore_power_limits(pending, attempt, attempts, cards=None):
     """One attempt, under POWER_LOCK. Returns the keys that still need a card."""
     # Re-read under the lock: a limit the operator changed, or forgot, while
     # this thread was waiting must not be overwritten with the value it saw at
     # start.
     with STATE_LOCK:
         saved = dict(state.get("power_limits") or {})
-    cards = gpu_status()["gpus"]
+    if cards is None:
+        # A retry from the tick already has this tick's cards: probing again
+        # milliseconds later is a second SSH for the same answer.
+        cards = gpu_status()["gpus"]
     if not cards:
         log.info("power limits: the host answers with no cards yet (attempt %d/%d)",
                  attempt + 1, attempts)
@@ -3285,7 +3430,7 @@ def _restore_power_limits(pending, attempt, attempts):
         log.info("power limits restored: %s", ", ".join(applied))
         record_action("power limits restored: " + ", ".join(applied))
     if refused:
-        record_action(f"power limits: {len(refused)} card(s) refused the saved value")
+        _record_power_once(f"power limits: {len(refused)} card(s) refused the saved value")
     return left
 
 
@@ -3562,10 +3707,11 @@ def llama_logs_api(lines: int = 200, _: str = Depends(require_auth)):
 @app.post("/api/comfy/{action}")
 def comfy_action(action: str, _: str = Depends(require_auth)):
     global llm_blocked
-    out = comfy(action)
-    # A consumer the operator put back on the card must be movable again: the
-    # priority lock only means "already tried, nothing moved".
-    llm_blocked = False
+    with mode_gate(f"comfy {action}"):
+        out = comfy(action)
+        # A consumer the operator put back on the card must be movable again:
+        # the priority lock only means "already tried, nothing moved".
+        llm_blocked = False
     return out
 
 
@@ -3574,17 +3720,20 @@ def immich_ml_action(action: str, _: str = Depends(require_auth)):
     global llm_blocked
     if action not in ("start", "stop", "restart"):
         raise HTTPException(400, "action must be start, stop or restart")
-    out = immich_ml(action)
-    llm_blocked = False
+    with mode_gate(f"immich {action}"):
+        out = immich_ml(action)
+        llm_blocked = False
     return out
 
 
 @app.post("/api/jellyfin/accel/{accel}")
 def jellyfin_accel_action(accel: str, _: str = Depends(require_auth)):
     global llm_blocked
-    out = jellyfin_set_accel(accel)
-    llm_blocked = False
-    # An accelerator the operator picked by hand is not a fallback to restore.
-    state["jellyfin_before_llm"] = None
-    save_state()
+    with mode_gate(f"jellyfin {accel}"):
+        out = jellyfin_set_accel(accel)
+        llm_blocked = False
+        # An accelerator the operator picked by hand is not a fallback.
+        with STATE_LOCK:
+            state["jellyfin_before_llm"] = None
+            save_state()
     return out

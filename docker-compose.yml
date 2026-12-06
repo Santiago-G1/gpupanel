@@ -9,6 +9,9 @@ services:
     restart: unless-stopped
     # uvicorn is PID 1 and reaps nothing: `init` takes care of the ssh children.
     init: true
+    # A mode change can be mid-SSH for minutes; the default 10 s SIGKILL left
+    # the consumers half moved while the state already recorded the action.
+    stop_grace_period: 300s
     ports:
       # PUBLISH_ADDR is where the panel is reachable from: 127.0.0.1 keeps it
       # off the LAN behind a reverse proxy on the same host, 0.0.0.0 publishes
@@ -44,6 +47,7 @@ services:
       - LOGIN_WINDOW=${LOGIN_WINDOW:-300}
       # Whose X-Forwarded-For is believed: the reverse proxy in front, if any.
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
+      - PROXY_SECRET=${PROXY_SECRET:-}
       # Where the settings live: the bind mount below puts /state on ./state.
       - STATE_PATH=${STATE_PATH:-/state/auto.json}
       # llama.cpp and ComfyUI: the host they run on, and optionally the Proxmox

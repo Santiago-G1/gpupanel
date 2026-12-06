@@ -3343,3 +3343,180 @@ def test_metrics_are_not_blind_without_a_dashboard(monkeypatch, tmp_path):
 
     assert "gpu_panel_gpu_utilization_ratio{" in body
     assert "gpu_panel_auto_enabled 1" in body
+
+
+# --- one consumer transition at a time --------------------------------------
+def test_a_manual_action_does_not_wait_forever_for_the_tick(panel, monkeypatch):
+    monkeypatch.setattr(panel, "MODE_LOCK_TIMEOUT", 0.1)
+    monkeypatch.setattr(panel, "comfy", lambda action: {"action": action, "ok": True})
+    panel.MODE_LOCK.acquire()
+    try:
+        with pytest.raises(panel.HTTPException) as exc:
+            panel.comfy_action("start", "t")
+        assert exc.value.status_code == 503
+    finally:
+        panel.MODE_LOCK.release()
+
+    assert panel.comfy_action("start", "t")["ok"] is True
+
+
+def test_set_mode_answers_busy_instead_of_queueing(panel, monkeypatch):
+    monkeypatch.setattr(panel, "MODE_LOCK_TIMEOUT", 0.1)
+    panel.MODE_LOCK.acquire()
+    try:
+        with pytest.raises(panel.HTTPException) as exc:
+            panel.set_mode("llm", "t")
+        assert exc.value.status_code == 503
+    finally:
+        panel.MODE_LOCK.release()
+
+
+def test_the_gate_releases_after_a_failed_transition(panel):
+    with pytest.raises(RuntimeError):
+        with panel.mode_gate():
+            raise RuntimeError("boom")
+
+    assert panel.MODE_STATE["busy"] is False
+    assert panel.MODE_LOCK.acquire(blocking=False) is True
+    panel.MODE_LOCK.release()
+
+
+def test_the_status_says_a_transition_is_running(panel):
+    panel.MODE_STATE.update({"busy": True, "since": 1.0})
+    try:
+        assert panel.auto_snapshot()["mode_busy"] is True
+    finally:
+        panel.MODE_STATE.update({"busy": False, "since": 0.0})
+
+
+# --- who the proxy is, and what it may claim --------------------------------
+def test_a_cidr_proxy_is_trusted_from_the_bridge(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, TRUSTED_PROXIES="172.19.0.0/16")
+    peer = types.SimpleNamespace(host="172.19.0.1")
+    req = request(client=peer, headers={"x-forwarded-for": "203.0.113.9, 172.19.0.1"})
+
+    assert panel.client_key(req) == "203.0.113.9"
+
+
+def test_a_malformed_forwarded_hop_falls_back_to_the_peer(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, TRUSTED_PROXIES="172.19.0.0/16")
+    peer = types.SimpleNamespace(host="172.19.0.1")
+
+    assert panel.client_key(request(client=peer, headers={"x-forwarded-for": "not-an-ip"})) \
+        == "172.19.0.1"
+
+
+def test_an_untrusted_peer_cannot_claim_https(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path)
+    peer = types.SimpleNamespace(host="192.168.10.95")
+    req = request(client=peer, headers={"x-forwarded-proto": "https"})
+
+    assert panel.is_https(req) is False
+
+
+def test_a_trusted_peer_can_claim_https_and_the_first_value_wins(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, TRUSTED_PROXIES="192.168.10.4")
+    peer = types.SimpleNamespace(host="192.168.10.4")
+    req = request(client=peer, headers={"x-forwarded-proto": "https, http"})
+
+    assert panel.is_https(req) is True
+
+
+def test_a_proxy_secret_is_the_trust_anchor_from_the_bridge(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, PROXY_SECRET="s3cret")
+    peer = types.SimpleNamespace(host="172.19.0.1")
+    req = request(client=peer, headers={"x-panel-proxy-token": "s3cret",
+                                        "x-forwarded-proto": "https"})
+
+    assert panel.is_trusted_proxy(req) is True
+    assert panel.is_https(req) is True
+    assert panel.is_trusted_proxy(request(client=peer)) is False
+
+
+# --- the power retry does not storm ----------------------------------------
+def test_two_ticks_do_not_start_two_restores(panel, monkeypatch):
+    panel.state["power_limits_unapplied"] = {"uuid:x": 175}
+    panel.state["power_limits"] = {"uuid:x": 175}
+    started = []
+    monkeypatch.setattr(panel, "_start_restore", lambda **kwargs: started.append(kwargs) or True)
+
+    panel.retry_power_limits({"gpus": [{"uuid": "GPU-a"}]})
+    panel.POWER_RETRY["next"] = 0.0
+    panel.POWER_RESTORE["running"] = True
+    panel.retry_power_limits({"gpus": [{"uuid": "GPU-a"}]})
+
+    assert len(started) == 1
+
+
+def test_a_stale_power_key_stops_after_the_backoff(panel, monkeypatch):
+    panel.state["power_limits_unapplied"] = {"uuid:gone": 175}
+    panel.state["power_limits"] = {"uuid:gone": 175}
+    started = []
+    monkeypatch.setattr(panel, "_start_restore", lambda **kwargs: started.append(kwargs) or True)
+
+    for _ in range(panel.POWER_GIVE_UP + 3):
+        panel.POWER_RETRY["next"] = 0.0
+        panel.POWER_RESTORE["running"] = False
+        panel.retry_power_limits({"gpus": [{"uuid": "GPU-a"}]})
+
+    assert len(started) == panel.POWER_GIVE_UP
+
+
+def test_the_restore_uses_the_cards_the_tick_supplied(panel, monkeypatch):
+    calls = []
+    monkeypatch.setattr(panel, "gpu_status", lambda: calls.append(1) or {"gpus": []})
+
+    panel._restore_power_limits([], 0, 1, cards=[{"uuid": "GPU-a", "index": "0"}])
+
+    assert calls == []
+
+
+def test_a_repeated_power_failure_is_one_action_line(panel, tmp_path, monkeypatch):
+    monkeypatch.setattr(panel, "STATE_PATH", str(tmp_path / "auto.json"))
+    panel._record_power_once("power limits: 1 card(s) not applied")
+    panel._record_power_once("power limits: 1 card(s) not applied")
+
+    assert len(panel.state["actions"]) == 1
+
+
+def test_the_tick_publishes_busy_while_it_runs(panel, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(panel, "_auto_tick", lambda: seen.update(dict(panel.MODE_STATE)))
+
+    panel.auto_tick()
+
+    assert seen["busy"] is True and seen["operation"] == "auto tick"
+    assert panel.MODE_STATE["busy"] is False
+
+
+def test_status_reports_the_transition_holder(panel):
+    stub_gpu(panel, card())
+    panel.llama_models = lambda: []
+    panel.MODE_STATE.update({"busy": True, "since": time.time() - 5,
+                             "operation": "mode llm", "mode": "llm"})
+    try:
+        busy = panel.status("t")["busy"]
+    finally:
+        panel.MODE_STATE.update({"busy": False, "since": 0.0,
+                                 "operation": None, "mode": None})
+
+    assert busy["operation"] == "mode llm"
+    assert busy["mode"] == "llm"
+    assert busy["seconds"] >= 0
+    assert busy["power_restore"] is False
+
+
+def test_a_second_transition_is_told_who_holds_the_lock(panel, monkeypatch):
+    monkeypatch.setattr(panel, "MODE_LOCK_TIMEOUT", 0.05)
+    panel.MODE_STATE.update({"busy": True, "since": time.time(), "operation": "mode llm"})
+    panel.MODE_LOCK.acquire()
+    try:
+        with pytest.raises(panel.HTTPException) as exc:
+            panel.set_mode("media", "t")
+    finally:
+        panel.MODE_LOCK.release()
+        panel.MODE_STATE.update({"busy": False, "since": 0.0, "operation": None})
+
+    assert exc.value.status_code == 503
+    assert "mode llm is already running" in exc.value.detail
+    assert exc.value.headers["Retry-After"] == "5"

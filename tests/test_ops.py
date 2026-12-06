@@ -58,3 +58,14 @@ def test_compose_forwards_nothing_the_panel_ignores():
     # change and see nothing happen.
     extra = composed_variables() - app_variables() - {"PUBLISH_ADDR", "PUBLISH_PORT", "TZ", "SSH_PATH"}
     assert not extra, f"docker-compose.yml forwards unused: {sorted(extra)}"
+
+
+def test_a_deploy_does_not_sigkill_a_running_transition(panel):
+    import re
+    from pathlib import Path
+
+    compose = Path(__file__).resolve().parent.parent / "docker-compose.yml"
+    text = compose.read_text()
+    match = re.search(r"^\s+stop_grace_period:\s*(\d+)s\s*$", text, re.M)
+    assert match, "docker-compose.yml has no stop_grace_period"
+    assert int(match.group(1)) >= 120

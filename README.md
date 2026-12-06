@@ -255,7 +255,7 @@ it usable from scripts.
 | --- | --- | --- |
 | `/api/health` | GET | `ok`, `probe_ok`, `reason`, `cards`, `expected` and `router_ok`, answered from the last card probe and with no SSH of its own. **No auth**, because the container's own healthcheck is the caller: it says whether the panel can still see the card host. `router_ok` is the last `/v1/models` read: a router that is down makes every reading stale, but it is not the card host being gone, so it does not change the status code. |
 | `/api/session` | GET | Who the caller is. The only probe that never leaves the container. |
-| `/api/status` | GET | Every card the host reports, the processes on them attributed by UUID, `inventory` (cards vs expected), `configured` (which consumers exist here), `auto` (including the tick's heartbeat and last error), `state_writable`, Immich, Jellyfin, the router's models, the folder's models and ComfyUI's stats. |
+| `/api/status` | GET | Every card the host reports, the processes on them attributed by UUID, `inventory` (cards vs expected), `configured` (which consumers exist here), `auto` (including the tick's heartbeat and last error), `state_writable`, `busy` (the consumer transition holding the lock), Immich, Jellyfin, the router's models, the folder's models and ComfyUI's stats. |
 | `/metrics` | GET | Prometheus text exposition built from the last `/api/status`: card utilization/VRAM/temperature/power, consumer state, probe and tick counters, and `state_writable`. Bearer token only, no browser session, and it never probes the host: a scrape costs no SSH. |
 | `/api/mode/{llm,media,balanced,image}` | POST | The table above. |
 | `/api/auto` | POST | `enabled` and the three idle timers, `0…1440` minutes. |
@@ -392,7 +392,8 @@ instead of disappearing.
 | `SESSION_TTL` | `604800` | Seconds. |
 | `LOGIN_DELAY` | `0.4` | Seconds burned on a bad password. |
 | `LOGIN_MAX_FAILURES` | `5` | Failed logins from one address before the answer is `429`. `0` disables it. |
-| `TRUSTED_PROXIES` | empty | Comma-separated addresses of the reverse proxy in front. Only then is `X-Forwarded-For` believed, right to left, and the first address that is not a proxy is the client. Empty means the header is ignored: any client that reaches the panel directly writes it. |
+| `TRUSTED_PROXIES` | empty | Comma-separated addresses or CIDR blocks of the reverse proxy in front. Only then are `X-Forwarded-For` and `X-Forwarded-Proto` believed. Behind Docker the peer is the bridge gateway, not the proxy: include the bridge network (e.g. `172.16.0.0/12`) or use `PROXY_SECRET`. Empty means the headers are ignored. |
+| `PROXY_SECRET` | empty | A value the proxy sets as `X-Panel-Proxy-Token`; a request carrying it is trusted for forwarded headers even when the peer address is the Docker bridge. Keep the panel LAN-only: anything that can reach the port directly could spoof the header. |
 | `LOGIN_WINDOW` | `300` | Seconds the failures are counted over. |
 | `STATE_PATH` | `/state/auto.json` | Inside the container; the Compose file bind-mounts `./state` there. |
 | `AI_HOST` | `GPU_HOST` | Where llama.cpp and ComfyUI run. |

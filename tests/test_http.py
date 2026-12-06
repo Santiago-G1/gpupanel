@@ -78,14 +78,30 @@ def test_the_correct_password_is_not_locked_out_by_earlier_typos(panel, monkeypa
     assert r.status_code == 200
 
 
-def test_hsts_is_only_sent_over_https(panel):
+def test_hsts_is_only_sent_over_https(panel, monkeypatch):
     client = TestClient(panel.app)
     plain = client.get("/login")
     assert "strict-transport-security" not in plain.headers
 
+    # A header from a peer that is not a configured proxy is not believed.
+    spoofed = client.get("/login", headers={"x-forwarded-proto": "https"})
+    assert "strict-transport-security" not in spoofed.headers
+
+    monkeypatch.setattr(panel, "TRUSTED_PROXIES", ["testclient"])
     secure = client.get("/login", headers={"x-forwarded-proto": "https"})
     assert secure.headers["strict-transport-security"].startswith("max-age=")
     # The session cookie is Secure on the same condition.
     login = client.post("/api/login", headers={"x-forwarded-proto": "https"},
                         json={"user": panel.PANEL_USER, "password": panel.PANEL_PASSWORD})
     assert "secure" in login.headers["set-cookie"].lower()
+
+
+def test_a_proxy_secret_proves_the_proxy_from_the_bridge(panel, monkeypatch):
+    monkeypatch.setattr(panel, "PROXY_SECRET", "s3cret")
+    client = TestClient(panel.app)
+    r = client.get("/login", headers={"x-panel-proxy-token": "s3cret",
+                                      "x-forwarded-proto": "https"})
+    assert r.headers["strict-transport-security"].startswith("max-age=")
+    wrong = client.get("/login", headers={"x-panel-proxy-token": "nope",
+                                          "x-forwarded-proto": "https"})
+    assert "strict-transport-security" not in wrong.headers
