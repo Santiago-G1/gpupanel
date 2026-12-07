@@ -118,3 +118,4 @@ def test_a_cross_site_log_get_is_refused(panel, monkeypatch):
     assert cross.status_code == 403
     same = client.get("/api/llama/logs", headers={"sec-fetch-site": "same-origin"})
     assert same.status_code == 200
+    assert same.json()["lines"] == ["line"]

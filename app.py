@@ -3822,7 +3822,6 @@ def llama_load_api(body: dict = Body(default=None), _: str = Depends(require_aut
         raise HTTPException(502, "the router did not load the model") from None
 
 
-@app.get("/api/llama/logs")
 def require_same_origin(request: Request, actor: str = Depends(require_auth)) -> str:
     """A cookie GET that changes what the panel does is still a write.
 
@@ -3834,6 +3833,7 @@ def require_same_origin(request: Request, actor: str = Depends(require_auth)) ->
     return actor
 
 
+@app.get("/api/llama/logs")
 def llama_logs_api(request: Request, lines: int = 200,
                    _: str = Depends(require_same_origin)):
     """Tail of the llama.cpp service log, for debugging a load or a crash."""
