@@ -1429,6 +1429,49 @@ def llama_holding_card():
     return False
 
 
+# A log tail is one SSH of up to 25 s and the page polls it while Follow is on.
+LLAMA_LOG_TTL = 5
+LLAMA_LOG_CACHE = {"at": 0.0, "key": None, "value": None}
+LLAMA_LOG_LOCK = threading.Lock()
+# A path or a bare file name in the journal: the unit prints both.
+GGUF_TOKEN = re.compile(r"[^\s'\"<>()\[\],;]+\.gguf", re.I)
+
+
+def redact_log(lines):
+    """Keep model names the display filter hides out of the tail.
+
+    The tail is for debugging a load, not for naming a model the operator chose
+    not to show; the rest of the line is left alone.
+    """
+    if not LLAMA_PUBLIC_MODELS:
+        return list(lines)
+
+    def hide(match):
+        token = match.group(0)
+        base = token.rsplit("/", 1)[-1]
+        return token if public_model({"id": base}) else "[hidden model]"
+
+    return [GGUF_TOKEN.sub(hide, line) for line in lines]
+
+
+def llama_log_tail(lines=200):
+    """The tail, cached for a few seconds: Follow polls, journald does not."""
+    try:
+        lines = max(20, min(int(lines), LLAMA_LOG_MAX))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "lines must be an integer") from None
+    key = (LLAMA_LOG_UNIT, lines)
+    now = time.monotonic()
+    with LLAMA_LOG_LOCK:
+        hit = LLAMA_LOG_CACHE
+        if hit["value"] is not None and hit["key"] == key and now - hit["at"] < LLAMA_LOG_TTL:
+            return list(hit["value"])
+    out = redact_log(llama_logs(lines))
+    with LLAMA_LOG_LOCK:
+        LLAMA_LOG_CACHE.update({"at": time.monotonic(), "key": key, "value": list(out)})
+    return out
+
+
 def llama_logs(lines=200):
     """Last N journald lines of the llama.cpp unit, capped here and not in the browser."""
     try:
@@ -1532,8 +1575,17 @@ def _disk_entries(lines, roots):
             chosen[("path", root, rel)] = entry
             continue
         current = chosen.get(ident)
-        if current is None or _prefer_entry(entry, current):
+        if current is None:
+            entry["aliases"] = set()
             chosen[ident] = entry
+        elif _prefer_entry(entry, current):
+            # The name that lost the identity still names the same file: keep
+            # it so a preset written against either one is served.
+            entry["aliases"] = set(current.get("aliases") or ())
+            entry["aliases"].add(current["rel"])
+            chosen[ident] = entry
+        else:
+            current.setdefault("aliases", set()).add(entry["rel"])
     return list(chosen.values())
 
 
@@ -1583,14 +1635,18 @@ def _model_rows(entries):
         if shard:
             name = shard.group("stem")
             info = group["models"].setdefault(name, {"rel": rel, "size": 0, "mtime": 0,
-                                                     "parts": set(), "total": 0})
+                                                     "parts": set(), "total": 0,
+                                                     "aliases": set(), "root": entry["root"]})
+            info.setdefault("aliases", set()).update(entry.get("aliases") or ())
             info["parts"].add(int(shard.group("part")))
             info["total"] = max(info["total"], int(shard.group("total")))
             if int(shard.group("part")) == 1:
                 info["rel"] = rel
         else:
             info = group["models"].setdefault(stem, {"rel": rel, "size": 0, "mtime": 0,
-                                                     "parts": {1}, "total": 1})
+                                                     "parts": {1}, "total": 1,
+                                                     "aliases": set(), "root": entry["root"]})
+        info.setdefault("aliases", set()).update(entry.get("aliases") or ())
         info["size"] += entry["size"]  # weights only; the engram is reported apart
         info["mtime"] = max(info["mtime"], entry["mtime"])
 
@@ -1624,7 +1680,21 @@ def _model_rows(entries):
                                 "complete": not missing}
             if info["rel"] != f"{row['id']}.gguf":
                 row["path"] = info["rel"]
+            aliases = sorted(alias for alias in (info.get("aliases") or ()) if alias != info["rel"])
+            if aliases:
+                row["aliases"] = aliases
+            row["_root"] = info.get("root") or ""
             rows.append(row)
+    # Two roots can hold the same relative name: disambiguate only those rows,
+    # so every simple row keeps exactly the shape the API always had.
+    counts = {}
+    for row in rows:
+        counts[row["id"]] = counts.get(row["id"], 0) + 1
+    for row in rows:
+        if counts[row["id"]] > 1:
+            row["root"] = row.pop("_root", "")
+        else:
+            row.pop("_root", None)
     return sorted(rows, key=lambda model: model["id"].casefold())
 
 
@@ -1682,11 +1752,18 @@ def models_on_disk(force=False):
 
 
 def public_model(model):
-    """Whether the panel may name this id at all (see LLAMA_PUBLIC_MODELS)."""
+    """Whether the panel may name this id at all (see LLAMA_PUBLIC_MODELS).
+
+    The filter is a substring of the basename, never of the folder prefix, and
+    a full id whose family matches an entry names the same model.
+    """
     if not LLAMA_PUBLIC_MODELS:
         return True
-    name = str(model.get("id", "")).lower()
-    return any(p in name for p in LLAMA_PUBLIC_MODELS)
+    name = model_key(model.get("id"))
+    if any(p in name for p in LLAMA_PUBLIC_MODELS):
+        return True
+    family = family_key(model.get("id"))
+    return any(family_key(p) == family for p in LLAMA_PUBLIC_MODELS)
 
 
 def listed_models(models):
@@ -1709,6 +1786,40 @@ def model_key(name):
     return base.lower()
 
 
+# The quant tag in a file or preset name: `UD-IQ4_XS`, `Q4_K_XL`, `BF16`.
+QUANT_TOKEN = re.compile(
+    r"(?:^|[-_.])(?:ud[-_])?"
+    r"(?:iq\d+(?:[_-][a-z0-9]+)?|q\d+(?:[_-][a-z0-9]+)*|bf16|f16|f32|mx[a-z0-9]+)"
+    r"(?=$|[-_.])",
+    re.I,
+)
+
+
+def family_key(name):
+    """The model a file and its preset share, with the quant tag removed.
+
+    Unsloth names a file `<model>-UD-IQ4_XS` and the preset `<model>-IQ4_XS`;
+    comparing the stems alone leaves the row unserved. Only an exact family is
+    used, and only when it is unique on both sides.
+    """
+    key = model_key(name)
+    family = re.sub(r"[-_.]{2,}", "-", QUANT_TOKEN.sub("-", key)).strip("-._")
+    return family or key
+
+
+def model_keys(model):
+    """Every name a row may be served under."""
+    ident = str(model.get("id") or "")
+    keys = {model_key(ident), family_key(ident)}
+    directory = ident.rpartition("/")[0]
+    if directory:
+        keys.add(model_key(directory))
+    for alias in model.get("aliases") or ():
+        keys.add(model_key(alias))
+        keys.add(family_key(alias))
+    return {key for key in keys if key}
+
+
 def disk_models_view(models, served=()):
     """The folder says what there is, the router what it serves: mark both.
 
@@ -1718,10 +1829,30 @@ def disk_models_view(models, served=()):
     counts have to be able to say so.
     """
     states = {model_key(m.get("id")): str(m.get("status") or "") for m in served or ()}
+    families = {}
+    for model in served or ():
+        families.setdefault(family_key(model.get("id")), []).append(str(model.get("status") or ""))
+    family_rows = {}
+    for model in models:
+        family = family_key(model.get("id"))
+        family_rows[family] = family_rows.get(family, 0) + 1
     view = []
     for model in models:
-        key = model_key(model.get("id"))
-        row = {**model, "served": key in states, "loaded": states.get(key, "").startswith("load")}
+        keys = model_keys(model)
+        match = next((key for key in keys if key in states), None)
+        status = states.get(match, "") if match else ""
+        matched = "stem" if match else None
+        if match is None:
+            # Only a unique family on both sides is a match: guessing between
+            # two quants of the same model would mark the wrong file served.
+            family = family_key(model.get("id"))
+            hits = families.get(family)
+            if hits and len(hits) == 1 and family_rows.get(family) == 1:
+                status, matched = hits[0], "family"
+        row = {**model, "served": matched is not None,
+               "loaded": status.startswith("load")}
+        if matched:
+            row["matched"] = matched
         if not public_model(model):
             row["hidden"] = True
         view.append(row)
@@ -3692,9 +3823,21 @@ def llama_load_api(body: dict = Body(default=None), _: str = Depends(require_aut
 
 
 @app.get("/api/llama/logs")
-def llama_logs_api(lines: int = 200, _: str = Depends(require_auth)):
+def require_same_origin(request: Request, actor: str = Depends(require_auth)) -> str:
+    """A cookie GET that changes what the panel does is still a write.
+
+    The log tail costs an SSH and a script can point an <img> at it; a bearer
+    token is a script's own credential and stays exempt.
+    """
+    if actor != "token" and not same_origin(request):
+        raise HTTPException(403, "cross-origin request rejected")
+    return actor
+
+
+def llama_logs_api(request: Request, lines: int = 200,
+                   _: str = Depends(require_same_origin)):
     """Tail of the llama.cpp service log, for debugging a load or a crash."""
-    out = llama_logs(lines)
+    out = llama_log_tail(lines)
     return {
         "unit": LLAMA_LOG_UNIT,
         "host": AI_HOST,

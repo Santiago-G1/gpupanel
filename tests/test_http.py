@@ -105,3 +105,16 @@ def test_a_proxy_secret_proves_the_proxy_from_the_bridge(panel, monkeypatch):
     wrong = client.get("/login", headers={"x-panel-proxy-token": "nope",
                                           "x-forwarded-proto": "https"})
     assert "strict-transport-security" not in wrong.headers
+
+
+def test_a_cross_site_log_get_is_refused(panel, monkeypatch):
+    monkeypatch.setattr(panel, "LOGIN_DELAY", 0)
+    monkeypatch.setattr(panel, "llama_logs", lambda lines=200: ["line"])
+    client = TestClient(panel.app)
+    assert client.post("/api/login", json={
+        "user": panel.PANEL_USER, "password": panel.PANEL_PASSWORD}).status_code == 200
+
+    cross = client.get("/api/llama/logs", headers={"sec-fetch-site": "cross-site"})
+    assert cross.status_code == 403
+    same = client.get("/api/llama/logs", headers={"sec-fetch-site": "same-origin"})
+    assert same.status_code == 200

@@ -3520,3 +3520,89 @@ def test_a_second_transition_is_told_who_holds_the_lock(panel, monkeypatch):
     assert exc.value.status_code == 503
     assert "mode llm is already running" in exc.value.detail
     assert exc.value.headers["Retry-After"] == "5"
+
+
+# --- the log tail is cached, redacted and not a cross-site lever ------------
+def test_the_log_tail_is_cached_for_five_seconds(panel, monkeypatch):
+    calls = []
+    monkeypatch.setattr(panel, "llama_logs", lambda lines=200: calls.append(lines) or ["a"])
+
+    first = panel.llama_log_tail(50)
+    second = panel.llama_log_tail(50)
+    assert first == second == ["a"]
+    assert len(calls) == 1
+
+    panel.llama_log_tail(100)  # another size is another tail
+    assert len(calls) == 2
+
+
+def test_a_hidden_model_is_redacted_from_the_tail(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, LLAMA_PUBLIC_MODELS="qwen4")
+
+    out = panel.redact_log([
+        "/var/lib/llama/models/Secret-70B.gguf loaded",
+        "/var/lib/llama/models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS.gguf loaded",
+    ])
+
+    assert out[0] == "[hidden model] loaded"
+    assert "Qwen4-35B-A3B-UD-IQ4_XS.gguf" in out[1]
+
+
+def test_cross_site_log_gets_are_not_the_scripts_credential(panel):
+    cross = request(headers={"sec-fetch-site": "cross-site"})
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.require_same_origin(cross, "admin")
+    assert exc.value.status_code == 403
+    # A bearer token is the script's own credential: it stays exempt.
+    assert panel.require_same_origin(cross, "token") == "token"
+    assert panel.require_same_origin(request(headers={"sec-fetch-site": "same-origin"}),
+                                     "admin") == "admin"
+
+
+# --- one model, several names ----------------------------------------------
+def test_the_family_key_ignores_the_quant_tag(panel):
+    assert panel.family_key("Qwen4-35B-A3B-UD-IQ4_XS") == "qwen4-35b-a3b"
+    assert panel.family_key("Qwen4-35B-A3B-IQ4_XS") == "qwen4-35b-a3b"
+    assert panel.family_key("Qwen4-35B-A3B-Uncensored-IQ4_XS") == "qwen4-35b-a3b-uncensored"
+
+
+def test_a_ud_tagged_file_matches_its_public_preset(panel):
+    disk = [{"id": "qwen4/Qwen4-35B-A3B-UD-IQ4_XS", "size": 1, "mtime": 1}]
+
+    row = panel.disk_models_view(disk, [{"id": "Qwen4-35B-A3B-IQ4_XS", "status": "loaded"}])[0]
+
+    assert (row["served"], row["loaded"], row["matched"]) == (True, True, "family")
+
+
+def test_a_hardlink_alias_is_a_key(panel):
+    disk = [{"id": "a/Swift", "size": 1, "mtime": 1, "aliases": ["b/Swift-copy.gguf"]}]
+
+    row = panel.disk_models_view(disk, [{"id": "Swift-copy", "status": "loaded"}])[0]
+
+    assert (row["served"], row["loaded"]) == (True, True)
+
+
+def test_a_folder_named_preset_marks_the_file(panel):
+    disk = [{"id": "qwen4/Qwen4-35B-A3B-UD-IQ4_XS", "size": 1, "mtime": 1}]
+
+    row = panel.disk_models_view(disk, [{"id": "qwen4", "status": "unloaded"}])[0]
+
+    assert row["served"] is True
+
+
+def test_the_public_filter_ignores_the_folder_prefix(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, LLAMA_PUBLIC_MODELS="qwen4")
+
+    assert panel.public_model({"id": "qwen4/Secret-70B"}) is False
+    assert panel.public_model({"id": "qwen4/Qwen4-35B-A3B-UD-IQ4_XS"}) is True
+
+
+def test_two_roots_with_the_same_relative_id_are_two_rows(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, LLAMA_MODELS_DIR="/r1,/r2")
+    lines = [find_line("/r1/a.gguf", 10, ident="1:1"),
+             find_line("/r2/a.gguf", 20, ident="1:2")]
+    panel.ssh = lambda host, command, timeout=30: Proc("\n".join(lines) + "\n")
+
+    rows = panel.models_on_disk()
+
+    assert [(row["id"], row["root"]) for row in rows] == [("a", "/r1"), ("a", "/r2")]

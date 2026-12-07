@@ -507,3 +507,57 @@ def test_a_write_gets_a_minutes_deadline_while_a_read_keeps_45s(tmp_path):
     seen = run(tmp_path, body)
     assert seen[0][1] == 300000          # the write
     assert seen[1][1] == 45000           # the refresh it triggers
+
+
+def test_an_unchanged_poll_does_not_rewrite_the_list(tmp_path):
+    body = BASE_STATUS + """
+    const box = {_writes: 0};
+    Object.defineProperty(box, 'innerHTML',
+      {set(v) { box._writes += 1; box._value = v; }, get() { return box._value || ''; }});
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'llama-list' ? box : original(id));
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    await refresh(true);
+    return box._writes;
+    """
+    assert run(tmp_path, body) == 1
+
+
+def test_two_rows_with_the_same_name_both_render(tmp_path):
+    body = BASE_STATUS + """
+    s.disk_models = [
+      {id: 'Swift', root: '/r1', size: 10, mtime: 1, served: true, loaded: true},
+      {id: 'Swift', root: '/r2', size: 20, mtime: 2, served: false, loaded: false},
+    ];
+    s.llama = [{id: 'Swift', status: 'loaded'}];
+    const box = {innerHTML: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'llama-list' ? box : original(id));
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.innerHTML;
+    """
+    shown = run(tmp_path, body)
+    assert shown.count("Swift") == 2
+    assert "/r1" in shown and "/r2" in shown
+
+
+def test_a_family_match_does_not_add_a_second_row(tmp_path):
+    body = BASE_STATUS + """
+    s.disk_models = [{id: 'Qwen4-35B-A3B-UD-IQ4_XS', size: 10, mtime: 1,
+                      served: true, loaded: true, matched: 'family'}];
+    s.llama = [{id: 'Qwen4-35B-A3B-IQ4_XS', status: 'loaded'}];
+    const box = {innerHTML: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'llama-list' ? box : original(id));
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.innerHTML;
+    """
+    shown = run(tmp_path, body)
+    assert shown.count("Qwen4-35B-A3B") == 1
+    assert "served, not in the models folder" not in shown

@@ -170,6 +170,14 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
+
+// Keep the last string written to a node: a poll that changes nothing must not
+// destroy text selection, Ctrl-F highlights or a screen reader's cursor.
+function setHtml(el, html) {
+  if (!el || el._html === html) return;
+  el._html = html;
+  el.innerHTML = html;
+}
 let toastTimer, last = null, inflight = 0, actionInflight = 0, autoState = {};
 
 // Show the host being visited; the repo keeps a placeholder name.
@@ -387,25 +395,47 @@ function sizeLabel(bytes) {
 // One list for both sources. The router can serve a preset whose file lives
 // outside the scanned folder, and that row must not disappear just because
 // the folder answered.
+// The model a file and its preset share, with the quant tag removed. Mirrors
+// family_key() on the server: `...-UD-IQ4_XS` and `...-IQ4_XS` are one model.
+function familyKey(name) {
+  return modelKey(name)
+    .replace(/(^|[-_.])(ud[-_])?(iq\d+([_-][a-z0-9]+)?|q\d+([_-][a-z0-9]+)*|bf16|f16|f32|mx[a-z0-9]+)(?=$|[-_.])/g, '-')
+    .replace(/[-_.]{2,}/g, '-').replace(/^[-_.]+|[-_.]+$/g, '');
+}
+
+function rowKeys(m) {
+  const keys = new Set([modelKey(m.id), familyKey(m.id)]);
+  (m.aliases || []).forEach((alias) => { keys.add(modelKey(alias)); keys.add(familyKey(alias)); });
+  (m.keys || []).forEach((key) => keys.add(String(key).toLowerCase()));
+  keys.delete('');
+  return keys;
+}
+
 function modelRows(disk, llama, listingFailed) {
-  const rows = new Map();
-  disk.forEach((m) => rows.set(modelKey(m.id), {...m, inFolder: true}));
+  // An array, not a Map by name: two roots can hold the same relative id and
+  // both must keep a row. A server mark (`served`) is never reset here.
+  const rows = disk.map((m) => ({...m, inFolder: true, _keys: rowKeys(m)}));
+  const outside = new Map();
   llama.forEach((m) => {
-    const key = modelKey(m.id);
+    const keys = [modelKey(m.id), familyKey(m.id)];
     const status = String(m.status || '');
-    const row = rows.get(key);
-    if (row) {
-      row.status = status;
-      row.served = true;
-      row.loaded = status.startsWith('load');
-    } else {
-      // Served from outside the folder: a location fact, not a fault. When the
-      // folder could not be read, the row says that instead of guessing.
-      rows.set(key, {id: m.id, status, served: true, loaded: status.startsWith('load'),
-                     inFolder: false, folderRead: !listingFailed});
+    const hits = rows.filter((row) => keys.some((key) => row._keys.has(key)));
+    if (hits.length) {
+      hits.forEach((row) => {
+        row.status = status;
+        row.served = true;
+        row.loaded = status.startsWith('load');
+      });
+      return;
     }
+    // Served from outside the folder: a location fact, not a fault. When the
+    // folder could not be read, the row says that instead of guessing.
+    const id = String(m.id);
+    if (outside.has(id.toLowerCase())) return;
+    outside.set(id.toLowerCase(), {id, status, served: true, loaded: status.startsWith('load'),
+                                   inFolder: false, folderRead: !listingFailed});
   });
-  return [...rows.values()];
+  return [...rows, ...outside.values()];
 }
 
 function modelRowHtml(m) {
@@ -416,7 +446,8 @@ function modelRowHtml(m) {
   if (m.engram) bits.push(`+${sizeLabel(m.engram_size)} engram`);
   if (m.vision) bits.push(m.mmproj_size ? `+${sizeLabel(m.mmproj_size)} vision` : '+vision');
   if (m.parts && !m.parts.complete) bits.push(`part ${m.parts.have.join('+')}/${m.parts.of} only`);
-  return `<div class="mono" style="font-size:12px">${mark} ${esc(m.id)} · ${bits.join(' · ')}</div>`;
+  const id = esc(m.id) + (m.root ? ` · ${esc(m.root)}` : '');
+  return `<div class="mono" style="font-size:12px">${mark} ${id} · ${bits.join(' · ')}</div>`;
 }
 
 function modelListHtml(disk, llama, counts, configured, dir, listingFailed) {
@@ -621,7 +652,7 @@ function renderAdvanced() {
       + shared.map((x) => esc(x.index)).join(', ')
       + ": this vendor's tool applies one limit to every card, so it stays on the slider above.</div>";
   }
-  box.innerHTML = html;
+  setHtml(box, html);
 
   box.querySelectorAll('input.pl-card').forEach((input) => {
     input.oninput = () => {
@@ -775,7 +806,7 @@ async function fetchAndPaint() {
   $('gpu-name').textContent = !gpus.length ? 'no cards'
     : gpus.length > 1 ? `${gpus.length} × ${g.name} · driver ${g.driver}`
     : `${g.name} · driver ${g.driver}`;
-  $('gpu-cards').innerHTML = gpus.length ? gpus.map((x) => {
+  setHtml($('gpu-cards'), gpus.length ? gpus.map((x) => {
     const used = num(x.mem_used), total = num(x.mem_total);
     const util = num(x.util);
     const usedPct = used !== null && total ? Math.round(100 * used / total) : undefined;
@@ -811,7 +842,7 @@ async function fetchAndPaint() {
         card('SM / Mem clock', `${readingHtml(x.clk_sm, 'MHz')} / ${readingHtml(x.clk_mem, 'MHz')}`)
       }</div>
     </div>`;
-  }).join('') : '<div class="k">The card host answers and lists no card at all.</div>';
+  }).join('') : '<div class="k">The card host answers and lists no card at all.</div>');
   $('pl-now').textContent = gpus.length ? gpus.map((x) => reading(x.power_limit, 'W')).join(' / ') : '—';
   // The range is every card's, not the first one's: a mixed machine has cards
   // that report nothing.
@@ -850,9 +881,9 @@ async function fetchAndPaint() {
   }
   $('pl-val').textContent = pl.value + ' W';
   const procs = gpus.flatMap((x) => (x.processes || []).map((p) => ({...p, gpu: x.index})));
-  $('procs').innerHTML = procs.length
+  setHtml($('procs'), procs.length
     ? procs.map(p => `<tr><td class="mono">${esc(p.gpu)}</td><td>${esc(p.pid)}</td><td class="mono">${esc(p.name)}</td><td>${esc(p.mem_mib)} MiB</td></tr>`).join('')
-    : '<tr><td colspan="4" class="k">—</td></tr>';
+    : '<tr><td colspan="4" class="k">—</td></tr>');
 
   autoState = s.auto || {};
   // A refresh every few seconds must not eat what is being typed.
@@ -874,8 +905,8 @@ async function fetchAndPaint() {
   $('panel-health').textContent = sick.join(' · ');
   // Newest first: the last thing it did is the question being asked.
   const history = Array.isArray(autoState.recent_actions) ? autoState.recent_actions : [];
-  $('actions').innerHTML = history.slice(-10).reverse()
-    .map((entry) => `<div>${esc(entry.at || '')} · ${esc(entry.text || '')}</div>`).join('');
+  setHtml($('actions'), history.slice(-10).reverse()
+    .map((entry) => `<div>${esc(entry.at || '')} · ${esc(entry.text || '')}</div>`).join(''));
   const jfDev = deviceLabel(str(s.jellyfin_accel));
   const moved = [];
   // The consumer's own state, not the mode flag: after a stop that failed the
@@ -907,10 +938,10 @@ async function fetchAndPaint() {
     ? `<span class="k">router: ${esc(s.llama.error)}</span>` : '';
   const modelCounts = {...(s.disk_counts || {}),
                        hiddenRouter: (s.llama_counts || {}).hidden || 0};
-  $('llama-list').innerHTML = routerError + diskError
+  setHtml($('llama-list'), routerError + diskError
     + modelListHtml(diskList, llama, modelCounts,
                     !!(s.configured && s.configured.llama_models_dir), s.models_dir,
-                    !!diskError);
+                    !!diskError));
 
   const ml = typeof s.immich_ml === 'string' ? s.immich_ml : (s.immich_ml?.error ? 'error' : '—');
   const mp = $('ml-pill');
