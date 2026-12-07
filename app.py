@@ -1433,6 +1433,9 @@ def llama_holding_card():
 LLAMA_LOG_TTL = 5
 LLAMA_LOG_CACHE = {"at": 0.0, "key": None, "value": None}
 LLAMA_LOG_LOCK = threading.Lock()
+# One reader at a time: two tabs polling Follow used to start two journalctl
+# SSH calls for the same tail.
+LLAMA_LOG_READ = threading.Lock()
 # A path or a bare file name in the journal: the unit prints both.
 GGUF_TOKEN = re.compile(r"[^\s'\"<>()\[\],;]+\.gguf", re.I)
 
@@ -1449,6 +1452,10 @@ def redact_log(lines):
     def hide(match):
         token = match.group(0)
         base = token.rsplit("/", 1)[-1]
+        # Projectors and engrams are components, not models: hiding their path
+        # only makes a failed vision load harder to read.
+        if base.lower().startswith(("mmproj", "engram")):
+            return token
         return token if public_model({"id": base}) else "[hidden model]"
 
     return [GGUF_TOKEN.sub(hide, line) for line in lines]
@@ -1466,9 +1473,15 @@ def llama_log_tail(lines=200):
         hit = LLAMA_LOG_CACHE
         if hit["value"] is not None and hit["key"] == key and now - hit["at"] < LLAMA_LOG_TTL:
             return list(hit["value"])
-    out = redact_log(llama_logs(lines))
-    with LLAMA_LOG_LOCK:
-        LLAMA_LOG_CACHE.update({"at": time.monotonic(), "key": key, "value": list(out)})
+    with LLAMA_LOG_READ:
+        # Another caller may have filled the cache while this one waited.
+        with LLAMA_LOG_LOCK:
+            hit = LLAMA_LOG_CACHE
+            if hit["value"] is not None and hit["key"] == key and time.monotonic() - hit["at"] < LLAMA_LOG_TTL:
+                return list(hit["value"])
+        out = redact_log(llama_logs(lines))
+        with LLAMA_LOG_LOCK:
+            LLAMA_LOG_CACHE.update({"at": time.monotonic(), "key": key, "value": list(out)})
     return out
 
 
@@ -1759,11 +1772,11 @@ def public_model(model):
     """
     if not LLAMA_PUBLIC_MODELS:
         return True
+    # A substring of the basename, never the folder prefix. Family equality is
+    # deliberately not used here: two quants of one model are different files,
+    # and naming one must not reveal the other.
     name = model_key(model.get("id"))
-    if any(p in name for p in LLAMA_PUBLIC_MODELS):
-        return True
-    family = family_key(model.get("id"))
-    return any(family_key(p) == family for p in LLAMA_PUBLIC_MODELS)
+    return any(p in name for p in LLAMA_PUBLIC_MODELS)
 
 
 def listed_models(models):

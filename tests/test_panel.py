@@ -3546,6 +3546,9 @@ def test_a_hidden_model_is_redacted_from_the_tail(monkeypatch, tmp_path):
 
     assert out[0] == "[hidden model] loaded"
     assert "Qwen4-35B-A3B-UD-IQ4_XS.gguf" in out[1]
+    # A component is not a model: its path stays readable for debugging.
+    kept = panel.redact_log(["/x/mmproj-F16.gguf and /x/engram-IQ4_NL.gguf"])
+    assert kept == ["/x/mmproj-F16.gguf and /x/engram-IQ4_NL.gguf"]
 
 
 def test_cross_site_log_gets_are_not_the_scripts_credential(panel):
@@ -3606,3 +3609,28 @@ def test_two_roots_with_the_same_relative_id_are_two_rows(monkeypatch, tmp_path)
     rows = panel.models_on_disk()
 
     assert [(row["id"], row["root"]) for row in rows] == [("a", "/r1"), ("a", "/r2")]
+
+
+def test_two_tabs_do_not_fetch_the_same_tail_twice(panel, monkeypatch):
+    calls = []
+    release = threading.Event()
+
+    def slow(lines=200):
+        calls.append(lines)
+        release.wait(2)
+        return ["line"]
+
+    monkeypatch.setattr(panel, "llama_logs", slow)
+    started = threading.Thread(target=lambda: panel.llama_log_tail(40))
+    started.start()
+    for _ in range(100):
+        if calls:
+            break
+        time.sleep(0.01)
+    second = threading.Thread(target=lambda: panel.llama_log_tail(40))
+    second.start()
+    release.set()
+    started.join(2)
+    second.join(2)
+
+    assert calls == [40]

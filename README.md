@@ -264,7 +264,7 @@ it usable from scripts.
 | `/api/reset` | POST | The panel's own defaults back: timers, auto-switch, and no saved power limits. The cards are left where they are. |
 | `/api/llama/unload` | POST | Unload every resident model. `409` when one is still `loading`: the router will not unload it and the card is not free yet. |
 | `/api/llama/load` | POST | Load a model with one token: the first served one, or the one in the body (`{"model": "..."}`). Blocks until the router answers; a model already loading or loaded is a no-op. |
-| `/api/llama/logs?lines=200` | GET | `journalctl` of the unit on `AI_HOST` (through `pct exec` when `AI_CTID` is set), capped at 2000 lines. |
+| `/api/llama/logs?lines=200` | GET | `journalctl` of the unit on `AI_HOST` (through `pct exec` when `AI_CTID` is set), capped at 2000 lines. Cached for 5 s and single-flight (Follow polling costs one SSH per window), model files the display filter hides are redacted, and a cookie request from another origin is refused. |
 | `/api/comfy/{start,stop,restart}` | POST | The ComfyUI container on `AI_HOST`; skipped when `COMFY_CONTAINER` is empty. |
 | `/api/immich/ml/{start,stop,restart}` | POST | `IMMICH_ML_CONTAINER` on `IMMICH_HOST`; skipped when it is not configured. |
 | `/api/jellyfin/accel/{value}` | POST | Rewrite the config and restart `JELLYFIN_CONTAINER`; skipped when not configured. The value is one of Jellyfin's own: `none`, `amf`, `qsv`, `nvenc`, `v4l2m2m`, `vaapi`, `videotoolbox`, `rkmpp`. |
