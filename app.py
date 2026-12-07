@@ -759,6 +759,17 @@ def is_trusted_proxy(request: Request) -> bool:
     return any(address in network for network in TRUSTED_NETWORKS)
 
 
+def trusting_address(host: str) -> bool:
+    """Whether one forwarded hop is one of our proxies."""
+    if host in TRUSTED_PROXIES:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(address in network for network in TRUSTED_NETWORKS)
+
+
 def is_https(request: Request) -> bool:
     if is_trusted_proxy(request):
         # A proxy may append: the first value is the one it saw.
@@ -2798,14 +2809,17 @@ def client_key(request):
     if not is_trusted_proxy(request):
         return peer
     hops = [hop.strip() for hop in request.headers.get("x-forwarded-for", "").split(",") if hop.strip()]
-    if hops:
-        # The leftmost entry is the client the proxy saw. A malformed one is
-        # the client's own text: fall back to the peer instead of trusting it.
+    # Right to left, skipping our proxies: the nearest proxy appends the
+    # address it saw as the LAST entry, so the first untrusted hop walking
+    # backwards is the client. Everything to its left is the client's own text
+    # and must never pick the throttle bucket.
+    for hop in reversed(hops):
         try:
-            ipaddress.ip_address(hops[0])
+            ipaddress.ip_address(hop)
         except ValueError:
             return peer
-        return hops[0]
+        if not trusting_address(hop):
+            return hop
     return peer
 
 

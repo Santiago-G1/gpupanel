@@ -3634,3 +3634,14 @@ def test_two_tabs_do_not_fetch_the_same_tail_twice(panel, monkeypatch):
     second.join(2)
 
     assert calls == [40]
+
+
+def test_the_leftmost_forwarded_hop_is_never_the_client(monkeypatch, tmp_path):
+    # An append-style proxy adds the address it saw at the end; a client that
+    # writes its own XFF must not get a fresh throttle bucket per guess.
+    panel = load(monkeypatch, tmp_path, TRUSTED_PROXIES="172.19.0.0/16")
+    peer = types.SimpleNamespace(host="172.19.0.1")
+    req = request(client=peer,
+                  headers={"x-forwarded-for": "10.9.9.9, 203.0.113.9, 172.19.0.1"})
+
+    assert panel.client_key(req) == "203.0.113.9"

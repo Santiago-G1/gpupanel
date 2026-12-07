@@ -561,3 +561,44 @@ def test_a_family_match_does_not_add_a_second_row(tmp_path):
     shown = run(tmp_path, body)
     assert shown.count("Qwen4-35B-A3B") == 1
     assert "served, not in the models folder" not in shown
+
+
+def test_two_quants_of_one_family_are_not_both_marked(tmp_path):
+    body = BASE_STATUS + """
+    s.disk_models = [
+      {id: 'Qwen3-8B-Q4_K_M', size: 10, mtime: 1, served: true, loaded: true},
+      {id: 'Qwen3-8B-Q8_0', size: 20, mtime: 2, served: false, loaded: false},
+    ];
+    s.llama = [{id: 'Qwen3-8B-Q4_K_M', status: 'loaded'},
+               {id: 'Qwen3-8B-Q8_0', status: 'unloaded'}];
+    const box = {innerHTML: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'llama-list' ? box : original(id));
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.innerHTML;
+    """
+    shown = run(tmp_path, body)
+    # Q4 is the loaded one; Q8 must stay unserved and not inherit its status.
+    assert "● Qwen3-8B-Q4_K_M" in shown
+    assert "○ Qwen3-8B-Q8_0" in shown
+    assert "served, not in the models folder" not in shown
+
+
+def test_a_folder_named_preset_does_not_add_an_outside_row(tmp_path):
+    body = BASE_STATUS + """
+    s.disk_models = [{id: 'qwen4/Qwen4-35B-A3B-Q4_K_XL', size: 10, mtime: 1,
+                      served: true, loaded: false}];
+    s.llama = [{id: 'qwen4', status: 'unloaded'}];
+    const box = {innerHTML: ''};
+    const original = document.getElementById;
+    document.getElementById = (id) => (id === 'llama-list' ? box : original(id));
+    fetch = () => Promise.resolve({ok: true, status: 200, headers: {get: () => 'application/json'},
+      json: () => Promise.resolve(s)});
+    await refresh(true);
+    return box.innerHTML;
+    """
+    shown = run(tmp_path, body)
+    assert shown.count("Qwen4-35B-A3B-Q4_K_XL") == 1
+    assert "served, not in the models folder" not in shown

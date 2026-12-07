@@ -404,8 +404,12 @@ function familyKey(name) {
 }
 
 function rowKeys(m) {
-  const keys = new Set([modelKey(m.id), familyKey(m.id)]);
-  (m.aliases || []).forEach((alias) => { keys.add(modelKey(alias)); keys.add(familyKey(alias)); });
+  const id = String(m.id || '');
+  const keys = new Set([modelKey(id)]);
+  // The folder a quant lives in is a name too: a preset can be called after it.
+  const directory = id.split('/').slice(0, -1).join('/');
+  if (directory) keys.add(modelKey(directory));
+  (m.aliases || []).forEach((alias) => keys.add(modelKey(alias)));
   (m.keys || []).forEach((key) => keys.add(String(key).toLowerCase()));
   keys.delete('');
   return keys;
@@ -414,24 +418,50 @@ function rowKeys(m) {
 function modelRows(disk, llama, listingFailed) {
   // An array, not a Map by name: two roots can hold the same relative id and
   // both must keep a row. A server mark (`served`) is never reset here.
-  const rows = disk.map((m) => ({...m, inFolder: true, _keys: rowKeys(m)}));
-  const outside = new Map();
+  const rows = disk.map((m) => ({...m, inFolder: true, _keys: rowKeys(m), _matched: false}));
+  const unmatched = [];
+  // Pass 1: exact names only (stem, folder, aliases). Two quants of one family
+  // must not be touched here: only the file the router actually named is.
   llama.forEach((m) => {
-    const keys = [modelKey(m.id), familyKey(m.id)];
+    const key = modelKey(m.id);
     const status = String(m.status || '');
-    const hits = rows.filter((row) => keys.some((key) => row._keys.has(key)));
-    if (hits.length) {
-      hits.forEach((row) => {
-        row.status = status;
-        row.served = true;
-        row.loaded = status.startsWith('load');
-      });
+    const hits = rows.filter((row) => row._keys.has(key));
+    if (!hits.length) {
+      unmatched.push(m);
       return;
     }
-    // Served from outside the folder: a location fact, not a fault. When the
-    // folder could not be read, the row says that instead of guessing.
+    hits.forEach((row) => {
+      row.status = status;
+      row.served = true;
+      row.loaded = status.startsWith('load');
+      row._matched = true;
+    });
+  });
+  const outside = new Map();
+  // Pass 2: the family fallback, only for a pair that is unique on both sides
+  // and only for a row the exact pass did not decide.
+  const stillOutside = [];
+  unmatched.forEach((m) => {
+    const family = familyKey(m.id);
+    const rowHits = rows.filter((row) => !row._matched && familyKey(row.id) === family);
+    const modelHits = unmatched.filter((other) => familyKey(other.id) === family);
+    if (rowHits.length === 1 && modelHits.length === 1) {
+      const row = rowHits[0];
+      const status = String(m.status || '');
+      row.status = status;
+      row.served = true;
+      row.loaded = status.startsWith('load');
+      row._matched = true;
+      return;
+    }
+    stillOutside.push(m);
+  });
+  // Pass 3: what the folder does not have is served from outside. A location
+  // fact, not a fault; an unread folder says so instead of guessing.
+  stillOutside.forEach((m) => {
     const id = String(m.id);
     if (outside.has(id.toLowerCase())) return;
+    const status = String(m.status || '');
     outside.set(id.toLowerCase(), {id, status, served: true, loaded: status.startsWith('load'),
                                    inFolder: false, folderRead: !listingFailed});
   });
