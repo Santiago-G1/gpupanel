@@ -55,7 +55,7 @@
   --border-strong: rgba(255, 255, 255, .16);
   --text: #eef1f6;
   --text-dim: #9aa3b2;
-  --text-faint: #656e7e;
+  --text-faint: #7c8596;
 
   --radius: 16px;
   --radius-sm: 10px;
@@ -159,8 +159,11 @@ header {
   display: flex;
   align-items: center;
   gap: clamp(12px, 2vw, 20px);
-  padding: 13px max(var(--gutter),
-    calc((100vw - var(--maxw)) / 2 + var(--gutter)));
+  /* 100% (not 100vw): the header must align with .wrap, and 100vw includes the
+     classic scrollbar. */
+  padding-block: 13px;
+  padding-inline: max(var(--gutter),
+    calc((100% - var(--maxw)) / 2 + var(--gutter)));
   border-bottom: 1px solid var(--border);
   background: color-mix(in srgb, var(--bg) 78%, transparent);
   -webkit-backdrop-filter: blur(18px) saturate(150%);
@@ -305,6 +308,18 @@ header .sub {
 .toplink:hover { color: var(--text); text-decoration: none; }
 
 #logout { padding: 7px 12px; font-size: 12.5px; }
+
+/* A quiet button that still reads as a button on hover. */
+button.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-dim);
+}
+button.ghost:hover:not(:disabled) {
+  background: var(--card-hover);
+  border-color: var(--border);
+  color: var(--text);
+}
 
 /* ----------------------------------------------------------------- rail ---
    Horizontal section chips. They scroll inside the rail on narrow screens,
@@ -595,6 +610,7 @@ footer {
 }
 
 label.k {
+  min-height: 24px;
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
@@ -977,6 +993,7 @@ pre code {
 
 details { margin-top: 10px; }
 summary {
+  padding: 4px 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1129,7 +1146,6 @@ summary:hover::before { border-color: var(--text); }
   letter-spacing: .1em;
   text-transform: uppercase;
 }
-.side .nav-sep { display: none; }
 
 /* ---------------------------------------------------------------- stale ---
    A failed poll keeps the last readings but makes it obvious they are old.
@@ -1193,6 +1209,8 @@ body.stale header { border-bottom-color: color-mix(in srgb, var(--pending) 24%, 
 /* ------------------------------------------------------------- responsive --- */
 @media (max-width: 1080px) {
   .topbar-side { gap: 12px; }
+  /* The wrapped header is ~105px tall on a phone: anchors clear it. */
+  h2, .card { scroll-margin-top: 112px; }
   .stamp { max-width: 190px; }
 }
 

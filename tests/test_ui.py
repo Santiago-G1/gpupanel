@@ -113,3 +113,31 @@ def test_the_live_clock_is_not_announced_by_screen_readers():
     # reader queue a clock announcement forever.
     html = (STATIC / "index.html").read_text()
     assert 'id="updated" aria-live' not in html
+
+
+def _luminance(hex_color):
+    value = hex_color.lstrip("#")
+    channels = [int(value[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def test_the_small_print_is_readable_on_the_dark_ground():
+    # The clock and the guide's nav labels are 10.5-11.5px: they need 4.5:1.
+    css = (STATIC / "panel.css").read_text()
+    ground = re.search(r"--bg:\s*(#[0-9a-fA-F]{6})", css).group(1)
+    faint = re.search(r"--text-faint:\s*(#[0-9a-fA-F]{6})", css).group(1)
+    darker, lighter = sorted((_luminance(ground), _luminance(faint)))
+    assert (lighter + 0.05) / (darker + 0.05) >= 4.5
+
+
+def test_the_card_alert_is_a_live_region():
+    html = (STATIC / "index.html").read_text()
+    assert re.search(r'id="gpu-alert"[^>]*role="status"[^>]*aria-live="polite"', html)
+
+
+def test_the_login_page_carries_its_fonts_inline_and_not_a_loader():
+    html = (STATIC / "login.html").read_text()
+    assert html.count("data:font/woff2;base64,") == 2
+    # A FontFace loader bypassed the policy and made the test meaningless.
+    assert "FontFace" not in html

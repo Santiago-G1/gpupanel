@@ -40,7 +40,7 @@
 </nav>
 <main class="wrap">
   <h2 class="section"><span class="ico" aria-hidden="true">▦</span>GPUs</h2>
-  <div class="card" id="gpu-alert" style="display:none"></div>
+  <div class="card" id="gpu-alert" role="status" aria-live="polite" style="display:none"></div>
   <div id="gpu-cards"></div>
 
   <h2 class="section"><span class="ico" aria-hidden="true">⚡</span>Power limit</h2>
@@ -176,7 +176,6 @@
     </div>
   </div>
 </main>
-</div>
 <footer class="mono">GET /api/status · automation: Authorization: Bearer &lt;token&gt;</footer>
 <div id="msg" role="status" aria-live="polite" aria-atomic="true"></div>
 
@@ -190,6 +189,22 @@ function setHtml(el, html) {
   el._html = html;
   el.innerHTML = html;
 }
+
+// The rail marks the section the URL points at. Without this the dashboard kept
+// "Overview" lit while the reader was down in Logs, and nothing was exposed to
+// assistive tech as the current item.
+function markRail() {
+  const hash = location.hash || '';
+  document.querySelectorAll('.rail a').forEach((a) => {
+    const href = a.getAttribute('href') || '';
+    const on = href.startsWith('#') ? href === hash : (hash === '' && href === '/');
+    a.classList.toggle('on', on);
+    if (on) a.setAttribute('aria-current', 'true');
+    else a.removeAttribute('aria-current');
+  });
+}
+window.addEventListener('hashchange', markRail);
+markRail();
 let toastTimer, last = null, inflight = 0, actionInflight = 0, autoState = {};
 
 // Show the host being visited; the repo keeps a placeholder name.

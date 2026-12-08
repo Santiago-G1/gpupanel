@@ -46,6 +46,7 @@ const ctx = {
   location: {href: 'http://panel.test/', pathname: '/', origin: 'http://panel.test'},
   fetch: () => { ctx.__fetches += 1; return Promise.reject(new Error('offline')); },
   __fetches: 0,
+  window: {addEventListener: () => {}},
   localStorage: {getItem: () => null, setItem: () => {}},
   setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
   encodeURIComponent, console,
@@ -602,3 +603,22 @@ def test_a_folder_named_preset_does_not_add_an_outside_row(tmp_path):
     shown = run(tmp_path, body)
     assert shown.count("Qwen4-35B-A3B-Q4_K_XL") == 1
     assert "served, not in the models folder" not in shown
+
+
+def test_the_rail_marks_the_section_of_the_url(tmp_path):
+    body = """
+    function link(href) {
+      const cls = new Set();
+      return {href, cls, attrs: {},
+        getAttribute() { return href; },
+        classList: {toggle(c, on) { on ? cls.add(c) : cls.delete(c); }},
+        setAttribute(k, v) { this.attrs[k] = v; },
+        removeAttribute(k) { delete this.attrs[k]; }};
+    }
+    const links = [link('/'), link('#sec-modes'), link('#logs')];
+    document.querySelectorAll = (sel) => (sel === '.rail a' ? links : []);
+    location.hash = '#logs';
+    markRail();
+    return links.map((l) => [l.cls.has('on'), l.attrs['aria-current'] || null]);
+    """
+    assert run(tmp_path, body) == [[False, None], [False, None], [True, "true"]]
