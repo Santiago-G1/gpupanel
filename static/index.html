@@ -164,7 +164,7 @@
             <option>100</option><option selected>200</option><option>500</option><option>1000</option>
           </select>
         </label>
-        <label class="k"><input type="checkbox" id="log-follow"> Follow (5 s)</label>
+        <label class="k"><input type="checkbox" id="log-follow" checked> Follow (5 s)</label>
         <span class="k">journald · <b id="log-unit" class="mono">—</b></span>
       </div>
       <button id="log-refresh">Refresh</button>
@@ -1209,13 +1209,29 @@ async function loadLogs() {
 }
 
 let logTimer = null;
+const followBox = $('log-follow');
+
+function startFollow() {
+  clearInterval(logTimer);
+  logTimer = followBox.checked ? setInterval(loadLogs, 5000) : null;
+}
+
+// A log panel is for following: it starts on, and the choice survives a
+// reload. Before this it started off, so a fresh page showed one snapshot and
+// then looked frozen.
+function storedFollow() {
+  try { return localStorage.getItem('gpupanel.logfollow'); } catch (e) { return null; }
+}
+
+followBox.checked = storedFollow() !== '0';
 $('log-refresh').onclick = loadLogs;
 $('log-lines').onchange = loadLogs;
-$('log-follow').onchange = () => {
-  clearInterval(logTimer);
-  logTimer = $('log-follow').checked ? setInterval(loadLogs, 5000) : null;
+followBox.onchange = () => {
+  try { localStorage.setItem('gpupanel.logfollow', followBox.checked ? '1' : '0'); } catch (e) {}
+  startFollow();
   loadLogs();
 };
+startFollow();
 loadLogs();
 
 let inFlight = null;

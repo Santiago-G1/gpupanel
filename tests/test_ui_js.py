@@ -622,3 +622,18 @@ def test_the_rail_marks_the_section_of_the_url(tmp_path):
     return links.map((l) => [l.cls.has('on'), l.attrs['aria-current'] || null]);
     """
     assert run(tmp_path, body) == [[False, None], [False, None], [True, "true"]]
+
+
+def test_follow_is_on_when_the_page_opens(tmp_path):
+    body = """
+    const initial = [followBox.checked, logTimer];
+    let calls = 0;
+    globalThis.setInterval = (fn, ms) => { calls += 1; return 9; };
+    followBox.checked = false;
+    startFollow();
+    const off = [calls, logTimer];
+    followBox.checked = true;
+    startFollow();
+    return [initial, off, calls, logTimer];
+    """
+    assert run(tmp_path, body) == [[True, 0], [0, None], 1, 9]

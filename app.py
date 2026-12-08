@@ -1451,7 +1451,7 @@ def llama_holding_card():
 
 
 # A log tail is one SSH of up to 25 s and the page polls it while Follow is on.
-LLAMA_LOG_TTL = 5
+LLAMA_LOG_TTL = 3
 LLAMA_LOG_CACHE = {"at": 0.0, "key": None, "value": None}
 LLAMA_LOG_LOCK = threading.Lock()
 # One reader at a time: two tabs polling Follow used to start two journalctl
