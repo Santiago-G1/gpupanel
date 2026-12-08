@@ -7,31 +7,42 @@
 <link rel="stylesheet" href="/static/panel.css">
 </head>
 <body>
-<header>
-  <span class="dot" id="dot"></span>
-  <h1 id="host">GPU Control</h1>
-  <span class="sub" id="gpu-name">loading…</span>
-  <span class="sub" id="updated"></span>
-  <button id="logout" title="End this browser's session">Sign out</button>
+<header class="topbar">
+  <a class="brand" href="/" aria-label="GPU Control home">
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor"
+           stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="7" y="7" width="10" height="10" rx="2"></rect>
+        <path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4"></path>
+      </svg>
+    </span>
+    <span class="brand-copy">
+      <h1 id="host">GPU Control</h1>
+      <span class="brand-sub" id="gpu-name">loading…</span>
+    </span>
+  </a>
+  <div class="topbar-side">
+    <span class="live" title="Live: the panel is answering"><span class="dot" id="dot"></span>live</span>
+    <span class="stamp" id="updated"></span>
+    <a class="toplink" href="/howto">Guide</a>
+    <button id="logout" class="ghost" title="End this browser's session">Sign out</button>
+  </div>
 </header>
-<div class="shell">
-<nav class="side">
-  <a href="/" class="on">Dashboard</a>
-  <a href="/howto">How to use</a>
-  <span class="nav-label">On this page</span>
-  <a href="#modes">GPU modes</a>
+<nav class="rail" aria-label="Sections">
+  <a href="/" class="on">Overview</a>
+  <a href="#sec-modes">Modes</a>
   <a href="#consumers">Consumers</a>
-  <a href="#comfy">ComfyUI</a>
-  <a href="#jellyfin">Jellyfin</a>
-  <a href="#auto">Auto-switch</a>
-  <a href="#logs">llama.cpp logs</a>
+  <a href="#sec-comfy">ComfyUI</a>
+  <a href="#sec-jellyfin">Jellyfin</a>
+  <a href="#sec-auto">Auto-switch</a>
+  <a href="#logs">Logs</a>
 </nav>
-<main>
-  <h2>Cards</h2>
+<main class="wrap">
+  <h2 class="section"><span class="ico" aria-hidden="true">▦</span>GPUs</h2>
   <div class="card" id="gpu-alert" style="display:none"></div>
   <div id="gpu-cards"></div>
 
-  <h2>Power limit</h2>
+  <h2 class="section"><span class="ico" aria-hidden="true">⚡</span>Power limit</h2>
   <div class="card">
     <div class="row" style="justify-content:space-between">
       <span class="k">Current limit: <b id="pl-now" class="mono">—</b></span>
@@ -51,7 +62,7 @@
     </div>
   </div>
 
-  <h2 id="auto">Idle auto-switch</h2>
+  <h2 class="section" id="sec-auto"><span class="ico" aria-hidden="true">🌙</span>Idle auto-switch</h2>
   <div class="card">
     <div class="row" id="auto">
       <button id="auto-toggle">—</button>
@@ -74,11 +85,11 @@
     </div>
   </div>
 
-  <h2>Processes on the GPU</h2>
+  <h2 class="section"><span class="ico" aria-hidden="true">🧠</span>Processes on the GPU</h2>
   <div class="card"><table><thead><tr><th>GPU</th><th>PID</th><th>Process</th><th>VRAM</th></tr></thead>
     <tbody id="procs"><tr><td colspan="4" class="k">—</td></tr></tbody></table></div>
 
-  <h2 id="consumers">Consumers</h2>
+  <h2 class="section" id="consumers"><span class="ico" aria-hidden="true">🔌</span>Consumers</h2>
   <div class="two">
     <div class="card">
       <div class="k">llama.cpp <span id="llama-pill" class="pill">—</span></div>
@@ -98,7 +109,7 @@
     </div>
   </div>
 
-  <h2 id="modes">GPU modes <span class="pill acc" id="mode-now">—</span></h2>
+  <h2 class="section" id="sec-modes"><span class="ico" aria-hidden="true">🎚️</span>GPU modes <span class="pill acc" id="mode-now">—</span></h2>
   <div class="card">
     <div class="row" id="modes">
       <button class="pri" data-mode="llm">LLM (llama.cpp)</button>
@@ -114,7 +125,7 @@
     </div>
   </div>
 
-  <h2 id="comfy">ComfyUI <span class="pill" id="comfy-pill">—</span></h2>
+  <h2 class="section" id="sec-comfy"><span class="ico" aria-hidden="true">🎨</span>ComfyUI <span class="pill" id="comfy-pill">—</span></h2>
   <div class="card">
     <div class="row" id="comfy">
       <button class="on" data-comfy="start">Start (Image mode)</button>
@@ -132,7 +143,7 @@
     </div>
   </div>
 
-  <h2 id="jellyfin">Jellyfin</h2>
+  <h2 class="section" id="sec-jellyfin"><span class="ico" aria-hidden="true">📺</span>Jellyfin</h2>
   <div class="card">
     <div class="k">Current hardware acceleration: <b id="jf-accel" class="mono">—</b></div>
     <div class="k" style="margin-top:6px">
@@ -143,7 +154,7 @@
     <div class="row" id="jf" style="margin-top:10px"></div>
   </div>
 
-  <h2 id="logs">llama.cpp logs</h2>
+  <h2 class="section" id="logs"><span class="ico" aria-hidden="true">📜</span>llama.cpp logs</h2>
   <div class="card">
     <div class="row" style="justify-content:space-between">
       <div class="row">

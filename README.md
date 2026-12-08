@@ -527,3 +527,11 @@ Three, and none of them is in this repository: the panel's password, its token
 (`openssl rand -hex 32` each) and the SSH key that reaches the three hosts. In
 the lab the first two live in the Ansible vault and reach the container through
 the rendered `.env`; the key is `/root/.ssh` on the AI host, mounted read-only.
+
+## Fonts
+
+The dashboard bundles the variable Latin subsets of **Space Grotesk** and
+**Inter** in `static/fonts/` under the SIL Open Font License 1.1 (the two
+`OFL-*.txt` files next to them). They are served from the panel itself: no font
+CDN, no request leaves the LAN. The body falls back to the system UI font if a
+browser refuses the `woff2`.
