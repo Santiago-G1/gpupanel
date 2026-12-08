@@ -130,3 +130,16 @@ def test_a_font_is_served_as_a_font(panel):
     assert font.headers["content-type"] == "font/woff2"
     css = client.get("/static/panel.css")
     assert css.headers["content-type"].startswith("text/css")
+
+
+def test_the_login_page_font_is_allowed_by_the_policy(panel):
+    # login.html is served without a session and carries its display font as a
+    # data: URI; default-src alone would block it.
+    r = TestClient(panel.app).get("/login")
+    policy = r.headers["content-security-policy"]
+    assert "font-src 'self' data:" in policy
+
+
+def test_every_page_has_a_favicon(panel):
+    client = TestClient(panel.app)
+    assert 'rel="icon"' in client.get("/login").text

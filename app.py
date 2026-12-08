@@ -475,6 +475,9 @@ SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'self'; base-uri 'none'; object-src 'none'; "
         "frame-ancestors 'none'; form-action 'self'; img-src 'self' data:; "
+        # The login page carries its display font inline (it is served with no
+        # session and may not load /static): a data: font is still a font.
+        "font-src 'self' data:; "
         "connect-src 'self'; script-src 'self' 'unsafe-inline'; "
         "style-src 'self' 'unsafe-inline'"
     ),
