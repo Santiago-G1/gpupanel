@@ -119,3 +119,14 @@ def test_a_cross_site_log_get_is_refused(panel, monkeypatch):
     same = client.get("/api/llama/logs", headers={"sec-fetch-site": "same-origin"})
     assert same.status_code == 200
     assert same.json()["lines"] == ["line"]
+
+
+def test_a_font_is_served_as_a_font(panel):
+    # The panel sends X-Content-Type-Options: nosniff, so a woff2 answered as
+    # text/plain is a font the browser refuses to decode.
+    client = TestClient(panel.app)
+    font = client.get("/static/fonts/inter-latin-vf.woff2")
+    assert font.status_code == 200
+    assert font.headers["content-type"] == "font/woff2"
+    css = client.get("/static/panel.css")
+    assert css.headers["content-type"].startswith("text/css")

@@ -17,6 +17,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -454,6 +455,12 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="GPU control panel", lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 # Shared by the dashboard and the guide.
+# Fonts are served by this process, and the security headers include
+# `X-Content-Type-Options: nosniff`: a woff2 answered as text/plain is a font
+# the browser refuses to decode. Register the types before the mount, which
+# caches its guesses per extension on the first request.
+mimetypes.add_type("font/woff2", ".woff2")
+mimetypes.add_type("font/woff", ".woff")
 app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), name="static")
 
 # The page is a single document with its script inline, so the policy cannot
