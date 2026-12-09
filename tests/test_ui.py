@@ -1,5 +1,6 @@
 """The dashboard is wired by id: a missing element is a silent JavaScript error."""
 
+import json
 import os
 import re
 import shutil
@@ -92,12 +93,30 @@ def test_the_inline_javascript_parses(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 def test_the_login_page_only_sends_you_back_to_this_origin():
-    # `next=/\\evil.com` starts with a single slash and still leaves the origin:
-    # the check has to be on the parsed URL, not on its first characters.
+    # `next=//panel.test//evil.com` parses as this origin, but its pathname is
+    # `//evil.com`: handing that to `location.replace()` would leave the panel.
     html = (STATIC / "login.html").read_text()
-    assert "new URL(next, location.origin)" in html
-    assert "url.origin === location.origin" in html
+    match = re.search(r"function nextTarget\(raw\) \{.*?\n\}", html, re.S)
+    assert match, "login.html has no nextTarget()"
+
+    script = (
+        "globalThis.location = {origin: 'https://panel.test'};\n"
+        f"{match.group(0)}\n"
+        "const cases = ['//panel.test//evil.com', '//evil.com', '/howto', "
+        "'https://panel.test/x', 'https://evil.com/x', '/\\\\evil.com', "
+        "'https://panel.test@evil.com/'];\n"
+        "console.log(JSON.stringify(cases.map(nextTarget)));\n"
+    )
+    result = subprocess.run(["node", "-e", script], text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+
+    targets = json.loads(result.stdout)
+    assert all(target == "/" or target.startswith("https://panel.test/") for target in targets), targets
+    assert targets[0] == "/"
+    assert targets[1] == "/"
+    assert targets[2] == "https://panel.test/howto"
 
 
 def test_a_failed_poll_dims_the_controls_that_act_on_old_readings():

@@ -517,6 +517,23 @@ const err = document.getElementById('err');
 
 function fail(text) { err.textContent = text; err.className = 'show'; }
 
+// Where to go after login. Only this origin: `next=/\evil.com` starts with a
+// slash and still lands somewhere else, so the check is on the parsed URL. The
+// path is parsed again: `//panel.test//evil.com` passes the first check (same
+// origin) but its pathname starts with `//`, which `location.replace` would
+// take as another host.
+function nextTarget(raw) {
+  if (!raw) return '/';
+  try {
+    const url = new URL(raw, location.origin);
+    if (url.origin !== location.origin) return '/';
+    const target = new URL(url.pathname + url.search + url.hash, location.origin);
+    return target.origin === location.origin ? target.href : '/';
+  } catch (e) {
+    return '/';
+  }
+}
+
 form.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   err.className = '';
@@ -536,16 +553,7 @@ form.addEventListener('submit', async (ev) => {
       return;
     }
     const next = new URLSearchParams(location.search).get('next');
-    // Only this origin: `next=/\evil.com` starts with a slash and still lands
-    // somewhere else, so the check is on the parsed origin, not on the text.
-    let target = '/';
-    if (next) {
-      try {
-        const url = new URL(next, location.origin);
-        if (url.origin === location.origin) target = url.pathname + url.search + url.hash;
-      } catch (e) {}
-    }
-    location.replace(target);
+    location.replace(nextTarget(next));
   } catch (e) {
     fail('Could not reach the panel: ' + e.message);
   } finally {
