@@ -1137,11 +1137,12 @@ def test_factory_limits_forget_every_card_of_a_machine_wide_setter(panel, monkey
              {"index": "1", "uuid": "B", "vendor": "amd", "setter": "rocm-smi",
               "power_per_card": False, "power_default": "200", "power_min": "100", "power_max": "250"}]
     monkeypatch.setattr(panel, "gpu_status", lambda: {"gpus": cards})
-    monkeypatch.setattr(panel, "_apply_power", lambda planned: [{"index": "0", "ok": True}])
+    monkeypatch.setattr(panel, "_apply_power", lambda planned: [
+        {"index": "0", "key": panel.limit_key(cards[0]), "ok": True}])
     panel.state["power_limits"] = {panel.limit_key(cards[0]): 200, panel.limit_key(cards[1]): 200}
     panel._power_factory()
-    assert cards[0]["uuid"] not in panel.state["power_limits"]
-    assert cards[1]["uuid"] not in panel.state["power_limits"]
+    assert panel.limit_key(cards[0]) not in panel.state["power_limits"]
+    assert panel.limit_key(cards[1]) not in panel.state["power_limits"]
 
 
 def test_a_consumer_reading_is_reused_within_its_ttl(panel):
@@ -3645,3 +3646,233 @@ def test_the_leftmost_forwarded_hop_is_never_the_client(monkeypatch, tmp_path):
                   headers={"x-forwarded-for": "10.9.9.9, 203.0.113.9, 172.19.0.1"})
 
     assert panel.client_key(req) == "203.0.113.9"
+
+
+# --- regression tests from the 2026-12 audit --------------------------------
+def test_a_non_finite_idle_timestamp_is_dropped(monkeypatch, tmp_path):
+    (tmp_path / "auto.json").write_text(json.dumps({"last_busy": "inf"}))
+    panel = load(monkeypatch, tmp_path)
+
+    panel.load_state()
+
+    assert panel.state["last_busy"] is None
+    assert isinstance(panel.auto_snapshot()["idle_seconds"], int)
+
+
+def test_a_non_finite_reading_is_not_a_number(panel):
+    assert panel._tidy("nan") == "N/A"
+    assert panel._tidy("inf") == "N/A"
+    assert panel.as_number("nan", None) is None
+    assert panel.as_number("inf", 7) == 7
+
+
+def test_a_login_check_from_a_new_address_does_not_create_a_bucket(panel):
+    panel.LOGIN_FAILURES.clear()
+    for n in range(100):
+        assert panel.login_throttled(f"2001:db8::{n}") is False
+
+    assert panel.LOGIN_FAILURES == {}
+
+
+def test_the_login_failure_map_is_bounded(panel, monkeypatch):
+    panel.LOGIN_FAILURES.clear()
+    monkeypatch.setattr(panel, "LOGIN_MAX_KEYS", 16)
+    for n in range(100):
+        panel.login_failed(f"2001:db8::{n}")
+
+    assert len(panel.LOGIN_FAILURES) <= 16
+
+
+def test_an_expired_login_bucket_is_forgotten(panel, monkeypatch):
+    panel.LOGIN_FAILURES.clear()
+    monkeypatch.setattr(panel, "LOGIN_WINDOW", 10)
+    panel.LOGIN_FAILURES["old"] = [time.time() - 11]
+
+    assert panel.login_throttled("old") is False
+    assert "old" not in panel.LOGIN_FAILURES
+
+
+def test_a_router_answer_that_is_not_json_is_a_502(panel):
+    class NotJson(Reply):
+        def json(self):
+            raise ValueError("not json")
+
+    panel.llama_request = lambda *a, **kw: NotJson(200)
+
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.llama_load_api({}, "t")
+    assert exc.value.status_code == 502
+
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.llama_unload("t")
+    assert exc.value.status_code == 502
+
+
+def test_an_eight_digit_pci_address_matches_the_four_digit_bus(panel):
+    stub_probe(
+        panel,
+        gpu_lines=[nvidia_row(uuid="GPU-1111-2222")],
+        sysfs=[{"bdf": "0000:01:00.0", "drm": "card0", "vendor": "0x10de", "driver": "nvidia"}],
+        nvinfo=[{"uuid": "GPU-1111-2222", "bdf": "00000000:01:00.0"}],
+    )
+    cards = panel.gpu_status()["gpus"]
+
+    assert len(cards) == 1
+    assert (cards[0]["pci"], cards[0]["bus_visible"]) == ("0000:01:00.0", True)
+
+
+def test_a_headless_bus_is_not_a_card_off_the_bus(panel):
+    stub_probe(
+        panel,
+        gpu_lines=[nvidia_row(uuid="GPU-1111-2222")],
+        sysfs=[],
+        nvinfo=[{"uuid": "GPU-1111-2222", "bdf": "0000:01:00.0"}],
+    )
+    card = panel.gpu_status()["gpus"][0]
+
+    assert card["bus_visible"] is None
+
+
+def test_a_nvidia_smi_that_fails_for_another_reason_is_not_a_blind_card(panel):
+    stub_probe(
+        panel,
+        sysfs=[{"bdf": "0000:01:00.0", "drm": "card0", "vendor": "0x10de", "driver": "nvidia",
+                "name": "Tesla P100 PCIe 16GB"}],
+        nvinfo=[{"uuid": "GPU-1111-2222", "bdf": "0000:01:00.0"}],
+        gpu_lines=[],
+        gpu_rc="9",
+    )
+    probe = panel.probe_cards()
+
+    assert probe["cards"][0]["driver_visible"] is None
+    assert any("exited 9" in error for error in probe["errors"])
+
+
+def test_a_host_without_nvidia_smi_is_not_a_driver_failure(panel):
+    stub_probe(
+        panel,
+        tools={"nvidia-smi": False},
+        sysfs=[{"bdf": "0000:03:00.0", "drm": "card0", "vendor": "0x1002", "driver": "amdgpu",
+                "name": "Radeon RX 7900 XTX"}],
+        gpu_rc="127",
+    )
+    probe = panel.probe_cards()
+
+    assert probe["errors"] == []
+    assert probe["cards"][0]["driver_visible"] is True
+
+
+def test_a_legacy_index_limit_is_filed_under_the_card(panel):
+    cards = [card(index="0", power_limit="175.00")]
+    panel.state["power_limits"] = {"0": 150}
+    calls = []
+    panel.ssh = lambda host, command, timeout=30: calls.append(command) or Proc()
+
+    left = panel._restore_power_limits(["0"], 0, 1, cards)
+
+    assert calls == ["nvidia-smi -i 0 -pl 150"]
+    assert left == []
+    assert panel.state["power_limits"] == {"uuid:GPU-aaaa-bbbb": 150}
+
+
+def test_a_migrated_limit_follows_the_card_to_another_slot(panel):
+    first = card(index="0", power_limit="175.00")
+    panel.state["power_limits"] = {"0": 150}
+    calls = []
+    panel.ssh = lambda host, command, timeout=30: calls.append(command) or Proc()
+    panel._restore_power_limits(["0"], 0, 1, [first])
+
+    # The same card now enumerates second, and another card took slot 0.
+    cards = [card(index="0", uuid="GPU-bbbb", power_limit="200"),
+             card(index="1", power_limit="200")]
+    panel._restore_power_limits(["uuid:GPU-aaaa-bbbb"], 0, 2, cards)
+
+    assert calls == ["nvidia-smi -i 0 -pl 150", "nvidia-smi -i 1 -pl 150"]
+
+
+def test_a_shared_limit_runs_when_another_card_is_not_at_the_saved_value(panel):
+    amd = dict(vendor="amd", setter="rocm-smi", power_per_card=False,
+               power_min="150", power_max="300")
+    cards = [card(index="0", uuid="GPU-aaaa", power_limit="200", **amd),
+             card(index="1", uuid="GPU-bbbb", power_limit="250", **amd)]
+    panel.state["power_limits"] = {"uuid:GPU-aaaa": 200, "uuid:GPU-bbbb": 200}
+    calls = []
+    panel.ssh = lambda host, command, timeout=30: calls.append(command) or Proc()
+
+    left = panel._restore_power_limits(list(panel.state["power_limits"]), 0, 1, cards)
+
+    assert calls == ["rocm-smi --setpoweroverdrive 200"]
+    assert left == []
+
+
+def test_a_shared_factory_failure_keeps_its_saved_limits(panel, monkeypatch):
+    nvidia = {"index": "0", "uuid": "GPU-a", "vendor": "nvidia", "setter": "nvidia-smi",
+              "power_per_card": True, "power_default": "250", "power_min": "100", "power_max": "250"}
+    amd = {"index": "1", "uuid": "GPU-b", "vendor": "amd", "setter": "rocm-smi",
+           "power_per_card": False, "power_default": "200", "power_min": "100", "power_max": "250"}
+    monkeypatch.setattr(panel, "gpu_status", lambda: {"gpus": [nvidia, amd]})
+    monkeypatch.setattr(panel, "_apply_power", lambda planned: [
+        {"index": "0", "key": panel.limit_key(nvidia), "ok": True},
+        {"index": "1", "key": panel.limit_key(amd), "ok": False},
+    ])
+    panel.state["power_limits"] = {panel.limit_key(nvidia): 150, panel.limit_key(amd): 180}
+
+    panel._power_factory()
+
+    assert panel.limit_key(nvidia) not in panel.state["power_limits"]
+    assert panel.limit_key(amd) in panel.state["power_limits"]
+
+
+def test_a_load_that_lands_during_the_tick_is_not_unloaded(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path)
+    stub_gpu(panel, card(util="0"))
+    panel.state["llama_idle_min"] = 1
+    panel.llama_models = lambda: [{"id": "big", "status": "loaded"}]
+    panel.last_busy = time.time() - 3600
+    panel.idle_hits = 1
+
+    def loaded_while_reading():
+        panel.last_busy = time.time()
+        return False
+
+    panel.card_is_busy = loaded_while_reading
+    panel.llama_unload_all = lambda: pytest.fail("unloaded a model loaded during the tick")
+
+    panel.auto_tick()
+
+
+def test_a_consumer_that_restarts_behind_the_panel_is_moved_again(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, IMMICH_HOST="root@immich.test")
+    stub_gpu(panel, card(util="90"))
+    panel.llama_models = lambda: [{"id": "big", "status": "loaded"}]
+    monkeypatch.setattr(panel, "llm_blocked", True)
+    calls = []
+    monkeypatch.setattr(panel, "immich_ml_state", lambda: "running")
+    monkeypatch.setattr(panel, "immich_ml", lambda action: calls.append(action) or {"ok": True})
+
+    panel.auto_tick()
+
+    assert calls == ["stop"]
+
+
+def test_a_half_read_immich_queue_is_not_an_idle_one(monkeypatch, tmp_path):
+    panel = load(monkeypatch, tmp_path, IMMICH_HOST="root@immich.test")
+    monkeypatch.setattr(panel, "ssh_script", lambda host, script, **kw: Proc(
+        "0 0\n0 0\n(error) NOAUTH Authentication required. 0 0\n"))
+
+    assert panel.immich_ml_queue_active() is None
+
+
+def test_a_jellyfin_path_with_spaces_is_quoted(panel, monkeypatch):
+    monkeypatch.setattr(panel, "JELLYFIN", True)
+    monkeypatch.setattr(panel, "JELLYFIN_XML", "/config dir/encoding.xml")
+    seen = []
+
+    def fake_ssh(host, command, timeout=30):
+        seen.append(command)
+        return Proc("vaapi\n")
+
+    monkeypatch.setattr(panel, "ssh", fake_ssh)
+    panel.jellyfin_accel()
+
+    assert "'/config dir/encoding.xml'" in seen[0]

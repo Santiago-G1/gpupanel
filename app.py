@@ -17,6 +17,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -74,6 +75,15 @@ def number(name, default, cast=int):
         raise RuntimeError(f"{name} must be a number, not {raw!r}") from None
 
 
+def _finite_number(value):
+    """A finite float, or None. `nan`/`inf` are readings no card actually gave."""
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def as_number(value, default=0.0):
     """A reading from nvidia-smi, or a default.
 
@@ -81,10 +91,8 @@ def as_number(value, default=0.0):
     power limit, a `utilization.gpu` with no driver support, a virtualised GPU.
     Those are not zero and must not become a traceback either.
     """
-    try:
-        return float(str(value).strip())
-    except (TypeError, ValueError):
-        return default
+    number = _finite_number(value)
+    return default if number is None else number
 
 
 # --- the cards, and the model server on them ---
@@ -550,7 +558,15 @@ def clean_state(stored):
         if key not in clean:
             continue
         try:
-            clean[key] = int(clean[key]) if key in WHOLE_STATE else float(clean[key])
+            if isinstance(clean[key], bool):
+                raise ValueError(clean[key])
+            if key in WHOLE_STATE:
+                clean[key] = int(clean[key])
+            else:
+                number = _finite_number(clean[key])
+                if number is None:
+                    raise ValueError(clean[key])
+                clean[key] = number
         except (TypeError, ValueError):
             log.warning("state: dropping %s=%r", key, clean.pop(key))
     for key in MAP_STATE + LIST_STATE:
@@ -560,11 +576,15 @@ def clean_state(stored):
     if "enabled" in clean and not isinstance(clean["enabled"], bool):
         log.warning("state: dropping enabled=%r", clean.pop("enabled"))
     revoked = {}
+    now = time.time()
     for nonce, exp in (clean.get("revoked") or {}).items():
         try:
-            revoked[str(nonce)] = int(exp)
+            exp = int(exp)
         except (TypeError, ValueError):
             log.warning("state: dropping revoked nonce %r", nonce)
+            continue
+        if exp > now:
+            revoked[str(nonce)] = exp
     clean["revoked"] = revoked
     # Same for the elements: `gpus_known` is compared with `in`, the events are
     # read with `.get`, and a string or an int there breaks the dashboard.
@@ -990,9 +1010,8 @@ def _tidy(value, scale=1, digits=None):
     The dashboard was written against nvidia-smi's strings and keeps working on
     them: the AMD half of the probe produces the same ones, in the same units.
     """
-    try:
-        raw = float(str(value).strip())
-    except (TypeError, ValueError):
+    raw = _finite_number(value)
+    if raw is None:
         return "N/A"
     scaled = raw / scale
     return str(int(round(scaled))) if digits is None else f"{scaled:.{digits}f}"
@@ -1070,7 +1089,7 @@ def sysfs_card(raw, vendor, tools):
         # The UUID is what nvidia-smi calls identity; amdgpu has `unique_id` and
         # the PCI address is the one every vendor has.
         "uuid": raw.get("unique_id") or raw.get("bdf") or None,
-        "pci": raw.get("bdf") or "",
+        "pci": _bdf(raw.get("bdf")),
         "vendor": vendor,
         "name": raw.get("name") or VENDOR_LABEL.get(vendor, "GPU"),
         "driver": raw.get("driver") or "",
@@ -1120,6 +1139,23 @@ def _gpu_row(line):
     return [parts[0], parts[1], name, *parts[-tail:]]
 
 
+def _bdf(value):
+    """A PCI address as `domain:bus:dev.fn`, whichever domain width printed it.
+
+    The kernel's `/sys` always uses four hex digits, while the NVIDIA driver
+    has printed eight (`00000000:01:00.0`). Comparing the raw strings made one
+    card look like a bus card *and* a lost driver card.
+    """
+    text = str(value or "").strip().lower()
+    parts = text.split(":")
+    if len(parts) != 3:
+        return text
+    try:
+        return f"{int(parts[0], 16):04x}:{parts[1]}:{parts[2]}"
+    except ValueError:
+        return text
+
+
 def build_cards(sections):
     """One card list from the two views the probe returns, and the errors.
 
@@ -1130,13 +1166,13 @@ def build_cards(sections):
     """
     tools = sections["tools"]
     errors = []
-    bus = {raw["bdf"]: raw for raw in sections["sysfs"] if raw.get("bdf")}
+    bus = {_bdf(raw.get("bdf")): raw for raw in sections["sysfs"] if raw.get("bdf")}
     # /proc/driver/nvidia is the only place that ties nvidia-smi's UUID to the
     # PCI address the bus reports, and both directions are needed: one to attach
     # the address to the driver's row, the other to keep the UUID of a card the
     # driver stopped listing.
-    uuid_by_bdf = {r["bdf"]: r["uuid"] for r in sections["nvinfo"] if r.get("bdf") and r.get("uuid")}
-    bdf_by_uuid = {r["uuid"]: r["bdf"] for r in sections["nvinfo"] if r.get("bdf") and r.get("uuid")}
+    uuid_by_bdf = {_bdf(r.get("bdf")): r["uuid"] for r in sections["nvinfo"] if r.get("bdf") and r.get("uuid")}
+    bdf_by_uuid = {r["uuid"]: _bdf(r.get("bdf")) for r in sections["nvinfo"] if r.get("bdf") and r.get("uuid")}
     cards = []
     claimed = set()
 
@@ -1151,7 +1187,9 @@ def build_cards(sections):
         card = dict(zip(GPU_KEYS, parts, strict=True))
         card["pci"] = bdf_by_uuid.get(card.get("uuid")) or ""
         card["vendor"] = "nvidia"
-        card["bus_visible"] = (card["pci"] in bus) if card["pci"] else None
+        # An empty bus view (a headless host with no nvidia-drm node) is not
+        # evidence that the card is off the bus.
+        card["bus_visible"] = (card["pci"] in bus) if (card["pci"] and bus) else None
         card["driver_visible"] = True
         card["setter"] = "nvidia-smi" if tools.get("nvidia-smi", True) else None
         card["power_per_card"] = True
@@ -1269,11 +1307,25 @@ def probe_cards():
         cards, errors = build_cards(sections)
         # A wedged `nvidia-smi` is not a card the driver lost: the probe kills it
         # after 10 s and only the bus view comes back, which used to be recorded
-        # as `blind` and counted as flapping every time it happened.
-        if (sections["rc"].get("gpu") or "") == "124":
+        # as `blind` and counted as flapping every time it happened. Any other
+        # non-zero exit is the same unknown driver view, and a missing tool is
+        # not an error on an AMD-only host.
+        gpu_rc = sections["rc"].get("gpu") or ""
+        if gpu_rc == "124":
             errors.append("nvidia-smi did not answer in 10 s: the driver's view is unknown")
             for card in cards:
-                if card.get("driver_visible") is False:
+                if card.get("vendor") == "nvidia" and card.get("driver_visible") is False:
+                    card["driver_visible"] = None
+            reason = "wedged"
+        elif gpu_rc == "127":
+            for card in cards:
+                if card.get("vendor") == "nvidia" and card.get("driver_visible") is False:
+                    card["driver_visible"] = None
+            reason = "ok" if cards else "empty"
+        elif gpu_rc not in ("", "0"):
+            errors.append(f"nvidia-smi exited {gpu_rc}: the driver's view is unknown")
+            for card in cards:
+                if card.get("vendor") == "nvidia" and card.get("driver_visible") is False:
                     card["driver_visible"] = None
             reason = "wedged"
         elif not cards:
@@ -1382,9 +1434,14 @@ def llama_models():
     try:
         r = llama_request("GET", "/v1/models")
         r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            # A proxy's HTML error page or a `{"data": null}` is not a router
+            # with no models, and it must not become a 200 with an error inside.
+            raise ValueError("the router did not answer with a model list")
         models = [
             {"id": m.get("id"), "status": (m.get("status") or {}).get("value", "unknown")}
-            for m in r.json().get("data", [])
+            for m in data["data"] if isinstance(m, dict)
         ]
     except Exception:
         router_ok = False
@@ -2095,14 +2152,22 @@ def immich_ml_queue_active():
         log.warning("Immich: could not read the ML queues, leaving it alone: %s",
                     (p.stderr or "").strip()[:120])
         return None
-    numbers = [int(line) for line in p.stdout.split() if line.isdigit()]
-    # Two numbers per queue (active + wait). A partial answer is a failed read,
-    # not a queue of zero: returning an undercount stopped Immich mid-job.
-    if len(numbers) != 2 * len(IMMICH_ML_QUEUES):
+    rows = [line.split() for line in p.stdout.splitlines() if line.strip()]
+    # One line per queue, two counters each. `NOAUTH` or a half-answered queue
+    # lands here as text; counting the digits it happens to contain read that
+    # queue as idle and stopped the container with work in it.
+    if len(rows) != len(IMMICH_ML_QUEUES):
         log.warning("Immich: partial ML queue read, leaving it alone: %s",
                     (p.stdout or "").strip()[:120])
         return None
-    return sum(numbers)
+    total = 0
+    for row in rows:
+        if len(row) != 2 or not all(value.isdigit() for value in row):
+            log.warning("Immich: partial ML queue read, leaving it alone: %s",
+                        (p.stdout or "").strip()[:120])
+            return None
+        total += int(row[0]) + int(row[1])
+    return total
 
 
 def immich_transcode():
@@ -2121,8 +2186,8 @@ def immich_transcode():
 def jellyfin_accel():
     if not JELLYFIN:
         return "unconfigured"
-    p = ssh(JELLYFIN_HOST, f"sed -n 's:.*<HardwareAccelerationType>\\([^<]*\\).*:\\1:p' {JELLYFIN_XML}",
-            timeout=8)
+    p = ssh(JELLYFIN_HOST, f"sed -n 's:.*<HardwareAccelerationType>\\([^<]*\\).*:\\1:p' "
+                           f"{shlex.quote(JELLYFIN_XML)}", timeout=8)
     return p.stdout.strip() or "unknown"
 
 
@@ -2142,7 +2207,7 @@ def jellyfin_set_accel(accel):
         return {"accel": accel, "skipped": "Jellyfin is not configured"}
     script = (
         "set -e\n"
-        f"F={JELLYFIN_XML}\n"
+        f"F={shlex.quote(JELLYFIN_XML)}\n"
         # Whatever happens, the container comes back up: a failed edit must not
         # leave Jellyfin stopped. A killed SSH ends the remote shell too, and
         # that is the case EXIT alone does not cover.
@@ -2640,6 +2705,16 @@ def _auto_tick():
     if in_use:
         # llama.cpp has priority over every other consumer of the card.
         done = []
+        if llm_blocked:
+            # A restart policy (or the operator) can put a consumer back on the
+            # card behind the panel. `llm_blocked` records one failed attempt,
+            # not a promise that nothing will ever appear again.
+            if IMMICH and immich_ml_state() == "running":
+                llm_blocked = False
+            if JELLYFIN:
+                current = jellyfin_accel()
+                if current in JELLYFIN_ACCEL_TYPES and current not in ("none", JELLYFIN_FALLBACK):
+                    llm_blocked = False
         if comfy_up and comfy_release():
             comfy_up = False
             done.append("ComfyUI stopped")
@@ -2688,7 +2763,12 @@ def _auto_tick():
                 idle_hits += 1
             if idle_hits >= 2:
                 idle_hits = 0
-                unloaded = llama_unload_all()
+                # A request or a load that landed while this tick was reading
+                # resets the clock. `llama_load` writes `last_busy` before it
+                # returns, so this catches the model it just loaded.
+                unloaded = []
+                if time.time() - last_busy > state["llama_idle_min"] * 60:
+                    unloaded = llama_unload_all()
                 if unloaded and not comfy_up and not comfy_unknown:
                     back = []
                     if IMMICH:
@@ -2801,6 +2881,9 @@ def howto(request: Request):
 # it stop instead. In memory on purpose: a restart is not a reason to forget.
 LOGIN_MAX_FAILURES = number("LOGIN_MAX_FAILURES", 5)
 LOGIN_WINDOW = number("LOGIN_WINDOW", 300)
+# One bucket per address, and the address can be an IPv6 /128 or a forwarded
+# header. Bound the map so a rotating source cannot grow it without limit.
+LOGIN_MAX_KEYS = 4096
 LOGIN_FAILURES = {}
 LOGIN_LOCK = threading.Lock()
 
@@ -2839,8 +2922,11 @@ def login_throttled(where):
         return False
     now = time.time()
     with LOGIN_LOCK:
-        recent = [when for when in LOGIN_FAILURES.get(where, []) if now - when < LOGIN_WINDOW]
-        LOGIN_FAILURES[where] = recent
+        # Pop and reinsert so only a caller with recent failures keeps a
+        # bucket: a check from a new address used to add an empty one.
+        recent = [when for when in LOGIN_FAILURES.pop(where, []) if now - when < LOGIN_WINDOW]
+        if recent:
+            LOGIN_FAILURES[where] = recent
         return len(recent) >= LOGIN_MAX_FAILURES
 
 
@@ -2848,12 +2934,18 @@ def login_failed(where):
     log.warning("login failed from %s", where)
     if not LOGIN_MAX_FAILURES:
         return
+    now = time.time()
     with LOGIN_LOCK:
-        if len(LOGIN_FAILURES) > 4096:
-            cutoff = time.time() - LOGIN_WINDOW
-            for key in [k for k, v in LOGIN_FAILURES.items() if not v or v[-1] < cutoff]:
-                LOGIN_FAILURES.pop(key, None)
-        LOGIN_FAILURES.setdefault(where, []).append(time.time())
+        LOGIN_FAILURES.setdefault(where, []).append(now)
+        if len(LOGIN_FAILURES) <= LOGIN_MAX_KEYS:
+            return
+        # Expired buckets first; a rotating source that fills the map still
+        # loses its oldest entry instead of growing it forever.
+        cutoff = now - LOGIN_WINDOW
+        for key in [k for k, v in LOGIN_FAILURES.items() if not v or v[-1] < cutoff]:
+            LOGIN_FAILURES.pop(key, None)
+        while len(LOGIN_FAILURES) > LOGIN_MAX_KEYS:
+            LOGIN_FAILURES.pop(next(iter(LOGIN_FAILURES)))
 
 
 def login(request: Request, body: dict):
@@ -3370,14 +3462,21 @@ def limit_key(card):
     identity and `amdgpu` calls `unique_id`; the PCI address stands in for a card
     that reports neither.
     """
-    uuid = card.get("uuid")
-    return f"uuid:{uuid}" if uuid else f"index:{card.get('index')}"
+    uuid = str(card.get("uuid") or "").strip()
+    if uuid and uuid != "N/A":
+        return f"uuid:{uuid}"
+    pci = str(card.get("pci") or "").strip()
+    if pci and pci != "N/A":
+        return f"pci:{pci}"
+    return f"index:{card.get('index')}"
 
 
-def card_for_key(key, by_uuid, by_index):
+def card_for_key(key, by_uuid, by_index, by_pci=None):
     """The card a saved limit belongs to, including state files keyed by index."""
     if key.startswith("uuid:"):
         return by_uuid.get(key[5:])
+    if key.startswith("pci:"):
+        return (by_pci or {}).get(key[4:])
     if key.startswith("index:"):
         return by_index.get(key[6:])
     return by_index.get(key)
@@ -3528,6 +3627,23 @@ def retry_power_limits(gpu):
         POWER_RESTORE.pop("cards", None)
 
 
+def _remember_limit_card(key, card):
+    """File an old index-keyed limit under the card it was restored on.
+
+    The older state files were keyed by `index`, which moves when a card is
+    re-enumerated. Once the value has been matched to a card, the uuid/pci key
+    keeps it on that card across a reboot or a slot change.
+    """
+    new = limit_key(card)
+    if new == key:
+        return
+    with STATE_LOCK:
+        limits = state.get("power_limits")
+        if isinstance(limits, dict) and key in limits:
+            limits[new] = limits.pop(key)
+            save_state()
+
+
 def _restore_power_limits(pending, attempt, attempts, cards=None):
     """One attempt, under POWER_LOCK. Returns the keys that still need a card."""
     # Re-read under the lock: a limit the operator changed, or forgot, while
@@ -3546,6 +3662,13 @@ def _restore_power_limits(pending, attempt, attempts, cards=None):
 
     by_uuid = {card.get("uuid"): card for card in cards if card.get("uuid")}
     by_index = {card.get("index"): card for card in cards}
+    by_pci = {_bdf(card.get("pci")): card for card in cards if card.get("pci")}
+    # A machine-wide setter has one value for every card it owns; the check has
+    # to look at all of them, not only the card named by the saved key.
+    shared_cards = {}
+    for card in cards:
+        if card.get("power_per_card") is False:
+            shared_cards.setdefault(card.get("setter"), []).append(card)
     applied, refused, shared, left = [], [], {}, []
     for key in pending:
         if key not in saved:
@@ -3557,7 +3680,7 @@ def _restore_power_limits(pending, attempt, attempts, cards=None):
             continue
         # The tools take whole watts; a stored 150.0 must not become "150.0".
         watts = int(watts)
-        card = card_for_key(key, by_uuid, by_index)
+        card = card_for_key(key, by_uuid, by_index, by_pci)
         if card is None:
             log.info("power limits: nothing on this host matches %s yet (attempt %d/%d)",
                      key, attempt + 1, attempts)
@@ -3570,6 +3693,8 @@ def _restore_power_limits(pending, attempt, attempts, cards=None):
             continue
         command = power_command(card, watts)
         if not command:
+            if as_number(card.get("power_limit"), None) == watts:
+                _remember_limit_card(key, card)
             continue
         if card.get("power_per_card") is False:
             # One value for every card that vendor owns: two saved values for
@@ -3579,13 +3704,22 @@ def _restore_power_limits(pending, attempt, attempts, cards=None):
                 if shared[setter] != watts:
                     log.warning("power limits: %s is one value for every card, "
                                 "keeping %s W", setter, shared[setter])
+                _remember_limit_card(key, card)
                 continue
-            shared[setter] = watts
-        if as_number(card.get("power_limit"), None) == watts:
+            peers = shared_cards.get(setter) or [card]
+            if all(as_number(peer.get("power_limit"), None) == watts for peer in peers):
+                _remember_limit_card(key, card)
+                shared[setter] = watts
+                continue
+        elif as_number(card.get("power_limit"), None) == watts:
+            _remember_limit_card(key, card)
             continue
 
         p = ssh(GPU_HOST, command)
         if p.returncode == 0:
+            _remember_limit_card(key, card)
+            if card.get("power_per_card") is False:
+                shared[card.get("setter")] = watts
             applied.append(f"GPU {card.get('index')} = {watts} W")
         else:
             refused.append(f"GPU {card.get('index')}")
@@ -3762,8 +3896,11 @@ def _power_factory():
         limits = state.get("power_limits")
         if not isinstance(limits, dict):
             limits = state["power_limits"] = {}
-        shared_setters = {card.get("setter") for card, _, _ in planned
-                          if card.get("power_per_card") is False}
+        shared_setters = {
+            card.get("setter") for card, _, _ in planned
+            if card.get("power_per_card") is False
+            and any(entry.get("key") == limit_key(card) and entry.get("ok") for entry in results)
+        }
         for card in cards:
             # A machine-wide command moved every card with its setter; a
             # per-card command only the ones that answered.
@@ -3841,7 +3978,7 @@ def llama_unload(_: str = Depends(require_auth)):
         unloaded = llama_unload_all()
     except HTTPException:
         raise
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         log.warning("llama unload: %s", exc)
         raise HTTPException(502, "the router did not answer") from None
     return {"unloaded": model_names([{"id": u["model"]} for u in unloaded])}
@@ -3854,7 +3991,7 @@ def llama_load_api(body: dict = Body(default=None), _: str = Depends(require_aut
         return llama_load((body or {}).get("model"))
     except HTTPException:
         raise
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         log.warning("llama load: %s", exc)
         raise HTTPException(502, "the router did not load the model") from None
 
