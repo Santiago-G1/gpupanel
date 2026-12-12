@@ -20,6 +20,7 @@ import logging
 import math
 import mimetypes
 import os
+import posixpath
 import re
 import secrets
 import shlex
@@ -387,7 +388,7 @@ POWER_RESTORE = {"running": False, "cards": None}
 RESTORE_LOCK = threading.Lock()
 POWER_BACKOFF = (60, 120, 300, 900, 1800)
 POWER_GIVE_UP = 8
-POWER_RETRY = {"next": 0.0, "tries": 0, "keys": frozenset()}
+POWER_RETRY = {"next": 0.0, "tries": 0, "keys": frozenset(), "seq": None, "last": 0.0}
 # A limit whose card never comes back is logged once, not once per attempt.
 POWER_NOTE = {"at": 0.0, "text": None}
 # One kernel-evidence SSH at a time. The dashboard polls every 5 s, and every
@@ -505,17 +506,19 @@ async def security_headers(request: Request, call_next):
             response = JSONResponse({"detail": "chunked requests are not accepted"}, status_code=411)
         elif length and length.isdigit() and int(length) > MAX_API_BODY:
             response = JSONResponse({"detail": "request body too large"}, status_code=413)
-    elif path.startswith("/static/") and path.endswith(".html"):
+    elif path.startswith("/static/") and posixpath.normpath(path).lower().endswith((".html", ".htm")):
         # The pages have their own routes, behind the login check: the static
         # mount is for CSS and the rest, and used to hand out the dashboard
-        # markup to anyone who asked for its path.
+        # markup to anyone who asked for its path. Normalize first: Starlette
+        # resolves `index.html/` back to the file, which bypassed the suffix
+        # check.
         response = JSONResponse({"detail": "Not Found"}, status_code=404)
     if response is None:
         response = await call_next(request)
     for name, value in SECURITY_HEADERS.items():
         # setdefault: the pages bring their own Cache-Control and must keep it.
         response.headers.setdefault(name, value)
-    if path.startswith("/api/"):
+    if path.startswith("/api/") or path == "/metrics":
         response.headers.setdefault("Cache-Control", "no-store")
     # Only over TLS: a browser ignores HSTS on a plain-HTTP answer, and the
     # header is what pins the proxy's certificate for a year.
@@ -544,11 +547,7 @@ def _usable_event(event):
     """
     if not isinstance(event, dict) or not isinstance(event.get("key"), str):
         return False
-    try:
-        float(event.get("ts"))
-    except (TypeError, ValueError):
-        return False
-    return True
+    return _finite_number(event.get("ts")) is not None
 
 
 def clean_state(stored):
@@ -560,13 +559,10 @@ def clean_state(stored):
         try:
             if isinstance(clean[key], bool):
                 raise ValueError(clean[key])
-            if key in WHOLE_STATE:
-                clean[key] = int(clean[key])
-            else:
-                number = _finite_number(clean[key])
-                if number is None:
-                    raise ValueError(clean[key])
-                clean[key] = number
+            number = _finite_number(clean[key])
+            if number is None:
+                raise ValueError(clean[key])
+            clean[key] = int(number) if key in WHOLE_STATE else number
         except (TypeError, ValueError):
             log.warning("state: dropping %s=%r", key, clean.pop(key))
     for key in MAP_STATE + LIST_STATE:
@@ -578,13 +574,12 @@ def clean_state(stored):
     revoked = {}
     now = time.time()
     for nonce, exp in (clean.get("revoked") or {}).items():
-        try:
-            exp = int(exp)
-        except (TypeError, ValueError):
+        number = _finite_number(exp)
+        if number is None:
             log.warning("state: dropping revoked nonce %r", nonce)
             continue
-        if exp > now:
-            revoked[str(nonce)] = exp
+        if number > now:
+            revoked[str(nonce)] = int(number)
     clean["revoked"] = revoked
     # Same for the elements: `gpus_known` is compared with `in`, the events are
     # read with `.get`, and a string or an int there breaks the dashboard.
@@ -616,13 +611,20 @@ def clean_state(stored):
                 info.pop("since_ts", None)
             else:
                 info["since_ts"] = since
+            if "lost" in info:
+                lost = as_number(info["lost"], None)
+                if lost is None or lost < 0:
+                    info.pop("lost", None)
+                else:
+                    info["lost"] = int(lost)
     if isinstance(clean.get("power_limits"), dict):
         limits = {}
         for key, value in clean["power_limits"].items():
-            try:
-                limits[str(key)] = int(float(value))
-            except (TypeError, ValueError):
+            number = _finite_number(value)
+            if number is None:
                 log.warning("state: dropping power limit %r=%r", key, value)
+                continue
+            limits[str(key)] = int(number)
         clean["power_limits"] = limits
     clean.setdefault("power_limits", {})
     return clean
@@ -655,8 +657,23 @@ def load_state():
         except OSError as rename_exc:
             log.warning("could not keep %s: %s", STATE_PATH, rename_exc)
     if not isinstance(stored, dict):
-        log.warning("ignoring %s: not an object", source)
-        return
+        # A valid JSON array/string is corruption too, not a first run: the
+        # backup may still hold the revoked nonces.
+        backup = f"{STATE_PATH}.bak"
+        try:
+            with open(backup) as fh:
+                candidate = json.load(fh)
+        except Exception:  # noqa: BLE001 - the backup is best effort
+            candidate = None
+        if not isinstance(candidate, dict):
+            log.warning("ignoring %s: not an object", source)
+            return
+        log.warning("%s is not an object; recovered %s", source, backup)
+        try:
+            os.replace(STATE_PATH, f"{STATE_PATH}.corrupt-{int(time.time())}")
+        except OSError as exc:
+            log.warning("could not keep %s: %s", STATE_PATH, exc)
+        stored, source = candidate, backup
     global last_busy
     with STATE_LOCK:
         state.update(clean_state(stored))
@@ -1334,6 +1351,12 @@ def probe_cards():
             reason = "empty"
         else:
             reason = "ok"
+        procs_rc = sections["rc"].get("procs") or ""
+        if procs_rc not in ("", "0", "127"):
+            errors.append(f"nvidia-smi compute-apps exited {procs_rc}: processes unknown")
+            for card in cards:
+                if card.get("vendor") == "nvidia":
+                    card["processes_unknown"] = True
         probe = {
             "host_ok": True,
             "cards": cards,
@@ -1361,6 +1384,16 @@ def probe_view(probe):
     }
 
 
+def is_llama_process(proc):
+    """Whether a compute process is llama.cpp itself.
+
+    The router's child keeps the VRAM while idle between requests, so it must
+    not keep the idle clock at zero forever; another consumer with the card is
+    activity, and a process list we could not read is unknown, not idle.
+    """
+    return "llama" in str(proc.get("name") or "").lower()
+
+
 def single_card(cards, probe=None):
     """The first card, with every card attached: what the controls read."""
     if not cards:
@@ -1379,7 +1412,12 @@ def single_card(cards, probe=None):
     # APUs never report a utilization percentage, and treating that as idle
     # unloaded llama.cpp in the middle of an inference.
     gpu["util_max"] = max(int(as_number(card.get("util"))) for card in cards)
-    gpu["busy"] = gpu["util_max"] > 0 or any(card.get("processes") for card in cards)
+    gpu["busy"] = (
+        gpu["util_max"] > 0
+        or any(card.get("processes_unknown") for card in cards)
+        or any(not is_llama_process(proc)
+               for card in cards for proc in (card.get("processes") or []))
+    )
     gpu["power_limits"] = [card.get("power_limit") for card in cards]
     gpu["gpus"] = cards
     if probe is not None:
@@ -1499,6 +1537,10 @@ def llama_holding_card():
         cards = gpu_status()["gpus"]
     except HTTPException:
         return None
+    if any(card.get("processes_unknown") for card in cards):
+        # A process list that could not be read is not an empty one: starting
+        # a consumer here would be the OOM this check exists to avoid.
+        return True
     for card in cards:
         for proc in card.get("processes") or []:
             name = str(proc.get("name") or "").lower()
@@ -2115,9 +2157,12 @@ def comfy_stats():
         queue = queue.json()
         out["queue"] = len(queue.get("queue_running") or []) + len(queue.get("queue_pending") or [])
     except Exception as exc:  # noqa: BLE001 - a starting container has no API yet
+        # The exception carries the internal COMFY_URL; the page gets a
+        # sentence, the operator gets the detail in `docker logs`.
+        log.warning("ComfyUI stats: %s", exc)
         out = {"state": comfy_state()}
         if out["state"] == "running":
-            out["error"] = str(exc)
+            out["error"] = "ComfyUI's API did not answer"
     return out
 
 
@@ -2488,8 +2533,8 @@ def track_gpus(gpus):
                 # `since` survives the event history, so a card that stays gone
                 # says for how long instead of only when it was noticed.
                 "since": previous.get("since") or at,
-                "since_ts": previous.get("since_ts") or now,
-                "lost": int(previous.get("lost") or 0) + 1,
+                "since_ts": as_number(previous.get("since_ts"), now),
+                "lost": int(as_number(previous.get("lost"), 0)) + 1,
                 "aer": previous.get("aer") or (state.get("gpus_aer") or {}).get(key),
             }
             events.append({**{k: down[key][k] for k in ("key", "uuid", "pci", "name", "vendor")},
@@ -2984,9 +3029,11 @@ async def login_endpoint(request: Request, body: dict = Body(...)):
     try:
         return login(request, body)
     except HTTPException as exc:
-        if exc.status_code == 401:
+        if exc.status_code in (401, 429):
             # Awaited, not slept: a sync handler holds a threadpool worker, and
-            # bad guesses would queue every SSH probe behind them.
+            # bad guesses would queue every SSH probe behind them. The 429 path
+            # needs it too: without the wait, a full bucket became an unlimited
+            # rate-limit-free oracle for the next guess.
             await asyncio.sleep(LOGIN_DELAY)
         raise
 
@@ -3077,7 +3124,14 @@ def status(_: str = Depends(require_auth)):
         jobs["disk"] = models_on_disk
     # Started before the card probe so the two overlap: they used to add up.
     futures = submit_probes(jobs)
-    gpu = gpu_status()
+    try:
+        gpu = gpu_status()
+    except Exception:
+        # A card host that is down must not leave this poll's consumer probes
+        # running on the pool after the request has already failed.
+        for future in futures.values():
+            future.cancel()
+        raise
     out = {"gpu": gpu, "gpus": gpu.pop("gpus"), "auto": auto_snapshot()}
     # One consumer transition at a time, and the page can say which one:
     # mode_gate and the auto tick publish the holder here.
@@ -3441,7 +3495,7 @@ def set_auto(body: dict = Body(...), _: str = Depends(require_auth)):
         if key in body:
             try:
                 value = int(body[key])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise HTTPException(400, f"{key} must be a whole number of minutes") from None
             if value < 0 or value > 1440:
                 raise HTTPException(400, f"{key} must be 0..1440 minutes")
@@ -3474,12 +3528,22 @@ def limit_key(card):
 def card_for_key(key, by_uuid, by_index, by_pci=None):
     """The card a saved limit belongs to, including state files keyed by index."""
     if key.startswith("uuid:"):
-        return by_uuid.get(key[5:])
+        value = key[5:]
+        card = by_uuid.get(value)
+        # An older AMD file stored the BDF as the uuid when `unique_id` was
+        # absent; the same card can still be found through its PCI address.
+        if card is None and ":" in value:
+            card = (by_pci or {}).get(_bdf(value))
+        return card
     if key.startswith("pci:"):
         return (by_pci or {}).get(key[4:])
     if key.startswith("index:"):
-        return by_index.get(key[6:])
-    return by_index.get(key)
+        candidates = by_index.get(key[6:])
+    else:
+        candidates = by_index.get(key)
+    if isinstance(candidates, list):
+        return candidates[0] if len(candidates) == 1 else None
+    return candidates
 
 
 def _apply_power(planned):
@@ -3609,17 +3673,26 @@ def retry_power_limits(gpu):
     """
     with STATE_LOCK:
         pending = dict(state.get("power_limits_unapplied") or {})
+        seq = state.get("gpus_seq")
     if not pending:
         POWER_RETRY.update({"next": 0.0, "tries": 0, "keys": frozenset()})
         return
     keys = frozenset(pending)
-    if keys != POWER_RETRY["keys"]:
-        POWER_RETRY.update({"keys": keys, "tries": 0, "next": 0.0})
+    if keys != POWER_RETRY["keys"] or seq != POWER_RETRY["seq"]:
+        # A different card set (a card came back) or a different pending set is
+        # new information: the give-up counter starts again.
+        POWER_RETRY.update({"keys": keys, "seq": seq, "tries": 0, "next": 0.0})
     now = time.time()
-    if (not gpu.get("gpus") or POWER_RESTORE["running"] or now < POWER_RETRY["next"]
-            or POWER_RETRY["tries"] >= POWER_GIVE_UP):
+    if (not gpu.get("gpus") or POWER_RESTORE["running"] or now < POWER_RETRY["next"]):
         return
+    if POWER_RETRY["tries"] >= POWER_GIVE_UP:
+        # A host that was down for hours must get one more chance, not stay
+        # latched until the container is recreated.
+        if now - POWER_RETRY["last"] < 1800:
+            return
+        POWER_RETRY["tries"] = 0
     POWER_RETRY["tries"] += 1
+    POWER_RETRY["last"] = now
     POWER_RETRY["next"] = now + POWER_BACKOFF[min(POWER_RETRY["tries"] - 1,
                                                   len(POWER_BACKOFF) - 1)]
     POWER_RESTORE["cards"] = gpu.get("gpus")
@@ -3661,7 +3734,9 @@ def _restore_power_limits(pending, attempt, attempts, cards=None):
         return [key for key in pending if key in saved]
 
     by_uuid = {card.get("uuid"): card for card in cards if card.get("uuid")}
-    by_index = {card.get("index"): card for card in cards}
+    by_index = {}
+    for card in cards:
+        by_index.setdefault(str(card.get("index")), []).append(card)
     by_pci = {_bdf(card.get("pci")): card for card in cards if card.get("pci")}
     # A machine-wide setter has one value for every card it owns; the check has
     # to look at all of them, not only the card named by the saved key.
@@ -3677,6 +3752,7 @@ def _restore_power_limits(pending, attempt, attempts, cards=None):
         watts = as_number(raw_watts, None)
         if watts is None:
             log.warning("power limits: %s holds %r, not a number", key, raw_watts)
+            left.append(key)
             continue
         # The tools take whole watts; a stored 150.0 must not become "150.0".
         watts = int(watts)
@@ -3690,11 +3766,17 @@ def _restore_power_limits(pending, attempt, attempts, cards=None):
         high = as_number(card.get("power_max"), None)
         if low is not None and high is not None and not low <= watts <= high:
             log.warning("power limits: %s cannot take %s W (%s-%s)", key, watts, low, high)
+            left.append(key)
             continue
         command = power_command(card, watts)
         if not command:
             if as_number(card.get("power_limit"), None) == watts:
                 _remember_limit_card(key, card)
+            else:
+                # The card cannot take a limit: keep it visible as unapplied
+                # instead of clearing `power_limits_unapplied` and claiming all
+                # saved values are in force.
+                left.append(key)
             continue
         if card.get("power_per_card") is False:
             # One value for every card that vendor owns: two saved values for
@@ -3755,7 +3837,7 @@ def _set_power(body):
     if advanced is None:
         try:
             watts = int(body.get("watts"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise HTTPException(400, "watts must be an integer") from None
         planned = [(card, watts, power_command(card, watts)) for card in cards]
         # The range is the cards', not a constant, and two cards in one machine
@@ -3791,10 +3873,18 @@ def _set_power(body):
             if not isinstance(entry, dict):
                 raise HTTPException(400, "every entry of cards must be an object")
             index = entry.get("index")
-            card = by_uuid.get(entry.get("uuid")) if entry.get("uuid") else None
-            if card is None and entry.get("vendor"):
-                card = by_pair.get((entry.get("vendor"), str(index)))
-            if card is None and not entry.get("vendor") and not entry.get("uuid"):
+            uuid = entry.get("uuid")
+            vendor = entry.get("vendor")
+            if uuid is not None and not isinstance(uuid, str):
+                raise HTTPException(400, "cards[].uuid must be a string")
+            if vendor is not None and not isinstance(vendor, str):
+                raise HTTPException(400, "cards[].vendor must be a string")
+            if isinstance(index, dict | list):
+                raise HTTPException(400, "cards[].index must be a number or a string")
+            card = by_uuid.get(uuid) if uuid else None
+            if card is None and vendor:
+                card = by_pair.get((vendor, str(index)))
+            if card is None and not vendor and not uuid:
                 candidates = by_index.get(str(index), [])
                 if len(candidates) > 1:
                     raise HTTPException(400, f"GPU {index} is ambiguous on this host: "
@@ -3813,7 +3903,7 @@ def _set_power(body):
                                          "for every card, not one per card")
             try:
                 watts = int(entry.get("watts"))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise HTTPException(400, f"cards[{index}].watts must be an integer") from None
             low = as_number(card.get("power_min"), None)
             high = as_number(card.get("power_max"), None)
