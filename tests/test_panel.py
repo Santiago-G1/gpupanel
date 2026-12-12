@@ -1791,7 +1791,7 @@ def test_llama_logs_are_capped(panel):
 PROBE_TOOLS = {"nvidia-smi": True}
 
 
-def probe(sysfs=(), nvinfo=(), gpu_lines=(), proc_lines=(), tools=None, gpu_rc="0"):
+def probe(sysfs=(), nvinfo=(), gpu_lines=(), proc_lines=(), tools=None, gpu_rc="0", procs_rc="0"):
     """What the probe script prints, section by section."""
     tools = PROBE_TOOLS if tools is None else tools
     lines = ["@@tools", "tool" + "".join(f"\t{name}={int(ok)}" for name, ok in tools.items())]
@@ -1803,7 +1803,7 @@ def probe(sysfs=(), nvinfo=(), gpu_lines=(), proc_lines=(), tools=None, gpu_rc="
     lines += list(gpu_lines)
     lines += ["@@gpu_rc", gpu_rc, "@@procs"]
     lines += list(proc_lines)
-    lines += ["@@procs_rc", "0", "@@end"]
+    lines += ["@@procs_rc", procs_rc, "@@end"]
     return "\n".join(lines)
 
 
@@ -3876,3 +3876,200 @@ def test_a_jellyfin_path_with_spaces_is_quoted(panel, monkeypatch):
     panel.jellyfin_accel()
 
     assert "'/config dir/encoding.xml'" in seen[0]
+
+
+def test_a_non_finite_saved_power_limit_is_dropped(panel):
+    # `int(float("inf"))` raised OverflowError, which the type-only handler
+    # missed; one hand-edited value took `/api/status` down.
+    clean = panel.clean_state({"power_limits": {"uuid:GPU-1": "inf", "uuid:GPU-2": 150}})
+    assert clean["power_limits"] == {"uuid:GPU-2": 150}
+
+
+def test_a_non_finite_integer_state_value_is_dropped(panel):
+    clean = panel.clean_state({
+        "llama_idle_min": "inf",
+        "gpus_seq": "1e400",
+        "revoked": {"nonce": "inf"},
+    })
+    assert "llama_idle_min" not in clean
+    assert "gpus_seq" not in clean
+    assert clean["revoked"] == {}
+
+
+def test_an_overflowing_timer_is_refused(panel):
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.set_auto({"llama_idle_min": float("inf")})
+    assert exc.value.status_code == 400
+
+
+def test_an_overflowing_power_value_is_refused(panel):
+    stub_gpu(panel, card())
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.set_power({"watts": float("inf")})
+    assert exc.value.status_code == 400
+
+    with pytest.raises(panel.HTTPException) as exc:
+        panel.set_power({"cards": [{"index": "0", "watts": float("inf")}]})
+    assert exc.value.status_code == 400
+
+
+def test_a_malformed_card_identity_is_a_400(panel):
+    stub_gpu(panel, card())
+    for entry in (
+        {"index": 0, "uuid": {"x": 1}, "watts": 150},
+        {"index": 0, "vendor": ["nvidia"], "watts": 150},
+        {"index": {"x": 1}, "watts": 150},
+    ):
+        with pytest.raises(panel.HTTPException) as exc:
+            panel.set_power({"cards": [entry]})
+        assert exc.value.status_code == 400
+
+
+def test_a_loaded_llama_process_does_not_hold_the_idle_clock(monkeypatch, tmp_path):
+    # The router child keeps the VRAM between requests. Treating its process as
+    # activity made the auto-unload unreachable whenever a model was loaded.
+    panel = load(monkeypatch, tmp_path)
+    stub_probe(
+        panel,
+        gpu_lines=[nvidia_row(util="0")],
+        proc_lines=["GPU-1111-2222, 4242, llama-server, 15000"],
+    )
+    panel.state["llama_idle_min"] = 1
+    panel.llama_models = lambda: [{"id": "big", "status": "loaded"}]
+    panel.last_busy = time.time() - 3600
+    unloaded = []
+    monkeypatch.setattr(panel, "llama_unload_all", lambda: unloaded.append(1) or [])
+
+    panel.auto_tick()
+    panel.auto_tick()
+
+    assert unloaded == [1]
+
+
+def test_a_failed_process_query_is_not_an_idle_card(panel):
+    stub_probe(panel, gpu_lines=[nvidia_row(util="0")], procs_rc="6")
+
+    gpu = panel.gpu_status()
+
+    assert gpu["busy"] is True
+    assert panel.llama_holding_card() is True
+
+
+def test_a_throttled_login_waits_too(panel, monkeypatch):
+    slept = []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(panel.asyncio, "sleep", fake_sleep)
+    panel.LOGIN_FAILURES["unknown"] = [time.time()] * panel.LOGIN_MAX_FAILURES
+    req = types.SimpleNamespace(client=None, headers={}, method="POST")
+
+    with pytest.raises(panel.HTTPException) as exc:
+        asyncio.run(panel.login_endpoint(req, {"user": "admin", "password": "nope"}))
+
+    assert exc.value.status_code == 429
+    assert slept == [panel.LOGIN_DELAY]
+
+
+def test_a_corrupt_lost_counter_does_not_break_tracking(panel):
+    panel.state["gpus_known"] = ["GPU-1"]
+    panel.state["gpus_names"] = {"GPU-1": {"name": "GPU"}}
+    panel.state["gpus_down"] = {"GPU-1": {"lost": "x", "since_ts": "soon"}}
+    panel.GPU_EVIDENCE = False
+
+    panel.track_gpus([])
+
+    assert panel.state["gpus_down"]["GPU-1"]["lost"] == 1
+
+
+def test_a_legacy_index_does_not_choose_between_two_vendors(panel):
+    nvidia = card(index="0", uuid="GPU-a", power_limit="175.00")
+    amd = card(index="0", uuid="0000:03:00.0", vendor="amd", power_limit="175.00",
+               pci="0000:03:00.0")
+    panel.state["power_limits"] = {"0": 150}
+    calls = []
+    panel.ssh = lambda host, command, timeout=30: calls.append(command) or Proc()
+
+    left = panel._restore_power_limits(["0"], 0, 1, [nvidia, amd])
+
+    assert calls == []
+    assert left == ["0"]
+
+
+def test_a_bdf_uuid_limit_falls_back_to_the_pci_card(panel):
+    amd = card(index="0", uuid=None, pci="0000:03:00.0", vendor="amd",
+               power_limit="175.00", setter="amd-smi")
+    panel.state["power_limits"] = {"uuid:0000:03:00.0": 150}
+    calls = []
+    panel.ssh = lambda host, command, timeout=30: calls.append(command) or Proc()
+
+    left = panel._restore_power_limits(["uuid:0000:03:00.0"], 0, 1, [amd])
+
+    assert calls == ["amd-smi set -g 0000:03:00.0 --power-cap 150"]
+    assert left == []
+    assert panel.state["power_limits"] == {"pci:0000:03:00.0": 150}
+
+
+def test_a_limit_the_card_cannot_take_stays_pending(panel):
+    stub_gpu(panel, card(index="0", power_min="160", power_max="250"))
+    panel.state["power_limits"] = {"0": 125}
+
+    left = panel._restore_power_limits(["0"], 0, 1, [card(index="0", power_min="160", power_max="250")])
+
+    assert left == ["0"]
+
+
+def test_the_power_retry_gets_one_more_chance_after_a_long_outage(panel, monkeypatch):
+    panel.state["power_limits_unapplied"] = {"uuid:x": 175}
+    panel.state["power_limits"] = {"uuid:x": 175}
+    started = []
+    monkeypatch.setattr(panel, "_start_restore", lambda **kwargs: started.append(kwargs) or True)
+    panel.POWER_RETRY.update({"tries": panel.POWER_GIVE_UP, "next": 0.0,
+                              "last": time.time() - 1801, "seq": panel.state.get("gpus_seq")})
+
+    panel.retry_power_limits({"gpus": [{"uuid": "GPU-a"}]})
+
+    assert len(started) == 1
+
+
+def test_a_card_change_resets_the_power_retry(panel, monkeypatch):
+    panel.state["power_limits_unapplied"] = {"uuid:x": 175}
+    panel.state["power_limits"] = {"uuid:x": 175}
+    panel.POWER_RETRY.update({"tries": panel.POWER_GIVE_UP, "next": 0.0,
+                              "last": time.time(), "seq": panel.state.get("gpus_seq")})
+    started = []
+    monkeypatch.setattr(panel, "_start_restore", lambda **kwargs: started.append(kwargs) or True)
+    panel.state["gpus_seq"] = int(panel.state.get("gpus_seq") or 0) + 1
+
+    panel.retry_power_limits({"gpus": [{"uuid": "GPU-a"}]})
+
+    assert len(started) == 1
+
+
+def test_a_non_object_state_recovers_the_backup(panel, tmp_path, monkeypatch):
+    target = tmp_path / "auto.json"
+    monkeypatch.setattr(panel, "STATE_PATH", str(target))
+    panel.state["revoked"] = {"nonce": 4102444800}
+    panel.save_state()
+    panel.save_state()  # the second save writes the backup
+
+    target.write_text("[]")
+    panel.state["revoked"] = {}
+    panel.load_state()
+
+    assert panel.state["revoked"] == {"nonce": 4102444800}
+    assert list(tmp_path.glob("auto.json.corrupt-*"))
+
+
+def test_comfy_stats_does_not_echo_its_url(panel, monkeypatch):
+    monkeypatch.setattr(panel, "COMFY_API", True)
+    monkeypatch.setattr(panel, "COMFY_URL", "http://comfy.test")
+    monkeypatch.setattr(panel, "comfy_state", lambda: "running")
+    monkeypatch.setattr(panel.httpx, "get", lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("http://comfy.test/system_stats refused")))
+
+    out = panel.comfy_stats()
+
+    assert out["error"] == "ComfyUI's API did not answer"
+    assert "comfy.test" not in json.dumps(out)

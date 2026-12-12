@@ -143,3 +143,16 @@ def test_the_login_page_font_is_allowed_by_the_policy(panel):
 def test_every_page_has_a_favicon(panel):
     client = TestClient(panel.app)
     assert 'rel="icon"' in client.get("/login").text
+
+
+def test_the_static_html_guard_survives_a_trailing_slash(panel):
+    client = TestClient(panel.app)
+    assert client.get("/static/index.html").status_code == 404
+    assert client.get("/static/index.html/").status_code == 404
+    assert client.get("/static/howto.html/").status_code == 404
+
+
+def test_metrics_is_not_cached(panel):
+    r = TestClient(panel.app).get("/metrics")
+    assert r.status_code == 401
+    assert r.headers.get("cache-control") == "no-store"
